@@ -473,7 +473,11 @@ def execute(sess: FlowSession, plan_src=None, console: str | None = None, really
                         backend.execution_policy(policy, precise_speed=precise_speed)
                     else:
                         backend.execution_policy(policy)
-            if len(group) > 1:
+            # a single move also goes as a trajectory in continuous mode: its own segments then pass through
+            # (no settle, and with pass_readback=false no readback) instead of stopping at every `max_step_deg`
+            one_move = (motion == "continuous" and len(group) == 1
+                        and p["steps"][group[0]]["kind"] == "move")
+            if len(group) > 1 or one_move:
                 rows_g, rb = _run_continuous(backend, p, group, None if policy == "air" else st,
                                              correct, grip_rb, tolerance_deg, final_only=policy == "air")
                 for row in rows_g:
