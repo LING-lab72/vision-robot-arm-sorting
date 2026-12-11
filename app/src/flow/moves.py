@@ -29,8 +29,26 @@ def joinable(step: dict) -> bool:
     return step["kind"] == "move" or (step["kind"] == "gripper" and step.get("action") != "grip")
 
 
-def ends_run(step: dict, correct: bool) -> bool:
-    return correct and step["plan"] == "place" and step["name"] == "lower"
+SLOW_STEPS = ("descend slow", "lower slow")
+
+
+def is_slow(step: dict) -> bool:
+    """A short last stretch the flow sends at the slow speed (GR5): the grasp's descent, and the bin entry."""
+    return step.get("name") in SLOW_STEPS
+
+
+def _lower(step: dict) -> bool:
+    return str(step.get("name", "")).startswith("lower")
+
+
+def ends_run(steps: Sequence[dict], i: int, correct: bool) -> bool:
+    """The run ends at the step that reaches the set-down pose -- the last `lower*` before the release -- so the
+    readback correction (planning/correct.py) runs there and not 2 cm above it."""
+    s = steps[i]
+    if not (correct and s["plan"] == "place" and _lower(s)):
+        return False
+    nxt = steps[i + 1] if i + 1 < len(steps) else None
+    return not (nxt is not None and nxt.get("kind") == "move" and _lower(nxt))
 
 
 def runs(steps: Sequence[dict], chosen: Sequence[int], mode: str = "steps", correct: bool = True) -> list[list[int]]:
@@ -49,7 +67,7 @@ def runs(steps: Sequence[dict], chosen: Sequence[int], mode: str = "steps", corr
             out.append([i])
             continue
         cur.append(i)
-        if ends_run(s, correct):
+        if ends_run(steps, i, correct):
             out.append(cur)
             cur = []
     if cur:
@@ -84,7 +102,7 @@ def policy_runs(steps, chosen, mode, correct, prefixes, slow=False):
     for group in runs(steps, chosen, mode, correct):
         for i in group:
             air = is_air(steps[i], prefixes)
-            policy = lambda s: 'slow' if slow and s.get('name') == 'descend slow' else ('air' if is_air(s, prefixes) else 'precise')
+            policy = lambda s: 'slow' if slow and is_slow(s) else ('air' if is_air(s, prefixes) else 'precise')
             previous = policy(steps[out[-1][-1]]) if out else None
             current = policy(steps[i])
             if out and i == out[-1][-1] + 1 and (air or current == 'slow') and current == previous:

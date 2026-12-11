@@ -454,7 +454,7 @@ def execute(sess: FlowSession, plan_src=None, console: str | None = None, really
                 group = group[:stop_after - n]
             backend.reset()
             policy = "air" if MV.is_air(p["steps"][group[0]], prefixes) else "precise"
-            if slow_enabled and p['steps'][group[0]].get('name') == 'descend slow':
+            if slow_enabled and MV.is_slow(p['steps'][group[0]]):
                 policy = 'slow'
             if (prefixes or slow_enabled) and hasattr(backend, "execution_policy"):
                 if policy == 'slow':
@@ -504,7 +504,7 @@ def execute(sess: FlowSession, plan_src=None, console: str | None = None, really
             if s["kind"] == "move" and st is not None and policy != "air":
                 first = rb
                 rb, fixes = _settle(backend, s["command"][:5], rb, st)
-            if correct and s["kind"] == "move" and s["plan"] == "place" and s["name"] == "lower":
+            if correct and s["kind"] == "move" and _is_last_lower(p, i):
                 rb, fix = _correct_held(backend, p, s["command"], rb, grip_rb)
             if s.get("action") == "grip":
                 grip_rb = rb              # where the pads really closed: the held block's model is rebuilt from it
@@ -553,6 +553,16 @@ def execute(sess: FlowSession, plan_src=None, console: str | None = None, really
     return dict(result, rows=rows)
 
 
+def _is_last_lower(p: dict, i: int) -> bool:
+    """Whether step i is the last `lower*` of a place's list: the one that reaches the set-down pose, where the
+    readback correction belongs (the entry into a bin may be several `lower slow` steps, GR5)."""
+    s = p["steps"][i]
+    if s["plan"] != "place" or not str(s["name"]).startswith("lower"):
+        return False
+    nxt = p["steps"][i + 1] if i + 1 < len(p["steps"]) else None
+    return not (nxt is not None and nxt.get("kind") == "move" and str(nxt.get("name", "")).startswith("lower"))
+
+
 def _run_continuous(backend, p: dict, group: Sequence[int], st: dict | None, correct: bool, grip_rb,
                     tolerance_deg: float, final_only: bool = False) -> tuple[list[dict], list]:
     """One run of steps as one trajectory (flow/moves.py); the settle and the readback correction at its end.
@@ -566,7 +576,7 @@ def _run_continuous(backend, p: dict, group: Sequence[int], st: dict | None, cor
     fixes, fix, first = [], None, rb
     if last["kind"] == "move" and st is not None:
         rb, fixes = _settle(backend, last["command"][:5], rb, st)
-    if correct and last["kind"] == "move" and last["plan"] == "place" and last["name"] == "lower":
+    if correct and last["kind"] == "move" and last["plan"] == "place" and str(last["name"]).startswith("lower"):
         rb, fix = _correct_held(backend, p, last["command"], rb, grip_rb)
     seconds = round(time.time() - began, 2)
     rows = []

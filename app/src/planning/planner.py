@@ -49,8 +49,9 @@ def _legs(name: str, r: RT.Route, j6: float, held: bool, trim: list) -> list[Ste
                  note=r.method if i == 0 else "", trim=trim) for i, (leg, c) in enumerate(zip(r.legs, r.checks))]
 
 
-def _vertical(w, start, delta, rise, target_margin=None):
-    """Open-pad centre follows Z in 2 mm increments; every interpolated joint leg is checked."""
+def _vertical(w, start, delta, rise, target_margin=None, held=None):
+    """Pad centre follows Z in 2 mm increments; every interpolated joint leg is checked. `held` is a block in
+    the fingers (a slower entry into a bin descends with one; the grasp's descent is empty-handed)."""
     pad = GR.pad_centre(start, delta)
     pitch = V.pitch_of(start)
     count = max(1, math.ceil(abs(rise) / .002))
@@ -60,8 +61,8 @@ def _vertical(w, start, delta, rise, target_margin=None):
         if q is None or not K.limits_ok(q + [start[4]]):
             return None
         q = q + [start[4]]
-        check = K.move_check(w, last, q, delta, None, target_margin=target_margin,
-                             table_margin=RT.table_allowance(w, last, q, delta, None))
+        check = K.move_check(w, last, q, delta, held, target_margin=target_margin,
+                             table_margin=RT.table_allowance(w, last, q, delta, held))
         if not check.ok:
             return None
         points.append(q); checks.append(check); last = q
@@ -335,6 +336,26 @@ def _plan_place(w: K.World, start5, held: GR.Held, dest: Destination, prefer_pit
         if dest.mode == "set":
             a5, r5 = rel.above, rel.pose
             lower = K.move_check(wd, a5, r5, c_delta, held, table_margin=RT.table_allowance(wd, a5, r5, c_delta, held))
+            # the same slow last centimetres as the grasp's descent (GR5), now on the way into the bin: the
+            # release pose is reached in 2 mm steps at the slow policy, the rest of the lower stays one move
+            entry: list = []
+            lower_to = r5
+            slow = t.raw.get("execute", {}).get("slow_descend", {})
+            if slow.get("enabled", False):
+                distance = slow.get("last_m", .02)
+                if isinstance(distance, bool) or not isinstance(distance, (int, float)) or not .001 <= distance <= .02:
+                    raise ValueError("slow_descend.last_m must be in .001.. .02 m")
+                rise = min(distance, GR.pad_centre(a5, c_delta)[2] - GR.pad_centre(r5, c_delta)[2])
+                vertical = _vertical(wd, r5, c_delta, rise, held=held) if rise > 0 else None
+                if vertical is None:
+                    why.append(f"pitch {rel.pitch} J5 {rel.j5}: no checked vertical slow entry into the bin")
+                    continue
+                points, checks = vertical
+                lower_to = points[-1]
+                lower = K.move_check(wd, a5, lower_to, c_delta, held,
+                                     table_margin=RT.table_allowance(wd, a5, lower_to, c_delta, held))
+                entry = [Step('move', 'lower slow', q, grip, True, check, trim=trim)
+                         for q, check in zip(list(reversed(points[:-1])) + [r5], reversed(checks))]
             back = K.move_check(after, r5, a5, o.delta, None, table_margin=RT.table_allowance(after, r5, a5, o.delta, None))
             retreat = None
             if t.raw.get('execute', {}).get('vertical_retreat', {}).get('enabled', False):
@@ -356,7 +377,8 @@ def _plan_place(w: K.World, start5, held: GR.Held, dest: Destination, prefer_pit
                 why.append(f"pitch {rel.pitch} J5 {rel.j5}: no way to above the spot ({carry.reason})")
                 continue
             steps = _legs("carry", carry, grip, True, trim)
-            steps.append(Step("move", "lower", r5, grip, True, lower, trim=trim))
+            steps.append(Step("move", "lower", lower_to, grip, True, lower, trim=trim))
+            steps += entry
             steps.append(Step("gripper", "release", r5, o.j6, False, rel.checks["open"], action=o.action,
                               note=f"pads move back and apart ({o.gap_m * 1000:.0f} mm); the block is set down "
                                    + {"table": "on the table", "stack": f"on {dest.support.name if dest.support else ''}",
