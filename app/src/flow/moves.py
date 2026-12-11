@@ -26,7 +26,10 @@ PASS_TOLERANCE_DEG = 8.0         # the flow's check of a passed-through step (th
 
 
 def joinable(step: dict) -> bool:
-    return step["kind"] == "move" or (step["kind"] == "gripper" and step.get("action") != "grip")
+    """Only moves join a continuous run. A gripper step (open / wide / any J6 target, grip) stays its own call:
+    in a joint trajectory J6 is segmented like a joint (a 60 deg opening became 5 segments of 12 deg, each
+    waiting its own segment_ms, 2026-12-11) and the console's own action is what the pads should do."""
+    return step["kind"] == "move"
 
 
 SLOW_STEPS = ("descend slow", "lower slow")
