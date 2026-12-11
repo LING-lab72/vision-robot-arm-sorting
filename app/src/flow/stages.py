@@ -22,6 +22,7 @@ for sub in ("", "pipeline", "tasks", "tools", "spatial", "vision"):
 
 import planning                                   # noqa: E402
 import solve                                      # noqa: E402
+import compute                                    # noqa: E402  (docs/current/53: plan/map on the host)
 from perception import blocks as PB               # noqa: E402
 from planning.collision_map import CollisionMap   # noqa: E402
 
@@ -174,9 +175,9 @@ def build_map(sess: FlowSession, located=None, extra_boxes: Sequence[dict] = (),
     """located.json (+ extra boxes {name, centre_m, size_m, yaw_deg}) -> collision_map.json.
     Blocks are upright boxes; bins are their four walls and floor plate under one label."""
     loc = load_json(located) if located is not None else sess.load("located.json")
-    m = solve.collision_map(loc, extra_boxes, cell_m, tuning)
+    m, info = compute.build_map(loc, extra_boxes, cell_m, tuning)
     m.source = dict(made_by="flow.build_map", located=str(sess.file("located.json")) if located is None else "given",
-                    t=time.time())
+                    t=time.time(), compute=info)
     m.save(sess.file("collision_map.json"))
     sess.log("map", objects=len(m.objects), shape=list(m.shape), cell_m=m.cell)
     return m
@@ -189,7 +190,8 @@ def plan(sess: FlowSession, task, cmap=None) -> dict:
     """Collision map + task (solve/pick_place.py) -> plan.json (pick, place, return MotionPlans)."""
     task, attempts = load_json(task), []
     src = cmap if cmap is not None else sess.file("collision_map.json")
-    out = solve.plan(CollisionMap.load(src), task, attempts)
+    out, info = compute.plan(CollisionMap.load(src), task, attempts)
+    out["compute"] = info
     for one in (*attempts, out):
         one["map"]["file"] = str(src) if isinstance(src, (str, Path)) else str(sess.file("collision_map.json"))
     if len(attempts) > 1:
