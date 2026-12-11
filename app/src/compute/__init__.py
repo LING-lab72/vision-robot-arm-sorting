@@ -47,8 +47,10 @@ def code_version() -> str:
 
 
 def config_hash() -> str:
-    """The configs a plan depends on besides the tuning (which travels with the request)."""
-    return _sha(*[(APP / "config" / n).read_bytes() for n in CONFIG_FILES if (APP / "config" / n).exists()])
+    """The configs a plan depends on besides the tuning (which travels with the request). Honours
+    ARM_CONFIG_DIR, so a site overlay counts as the config in use."""
+    from planning import config as C
+    return _sha(*[(C.CONFIG_DIR / n).read_bytes() for n in CONFIG_FILES if (C.CONFIG_DIR / n).exists()])
 
 
 def settings() -> dict | None:
