@@ -303,12 +303,14 @@ class Console:
     def grip_result(self) -> str | None:
         return (self.cs.status().get("grip") or {}).get("result")
 
-    def execution_policy(self, policy, slow_speed=None):
+    def execution_policy(self, policy, slow_speed=None, precise_speed=None):
         """Per-flow speed choice, leaving every controller resistance check intact."""
         speed = self.cs.status().get("speed") or {}
         if self.original_speed is None:
             self.original_speed = speed.get("value")
-        target = slow_speed if policy == 'slow' else (speed.get("max") if policy == "air" else self.original_speed)
+        target = (slow_speed if policy == 'slow'
+                  else speed.get("max") if policy == "air"
+                  else (precise_speed or self.original_speed))
         if target is None:
             raise RuntimeError("console does not report speed limits; nothing sent for this step")
         if not speed.get('min', 3) <= target <= speed.get('max', 40):
@@ -416,6 +418,11 @@ def execute(sess: FlowSession, plan_src=None, console: str | None = None, really
     if slow_enabled and (isinstance(slow_speed, bool) or not isinstance(slow_speed, (int, float)) or not 3 <= slow_speed <= 40):
         raise ValueError('slow_descend.speed_deg_s must be in 3..40')
     prefixes = air.get("step_prefixes", []) if air.get("enabled", False) else []
+    precise = settings.get("precise", {})
+    precise_speed = precise.get("speed")
+    if precise_speed is not None and (isinstance(precise_speed, bool)
+                                      or not isinstance(precise_speed, (int, float)) or not 3 <= precise_speed <= 40):
+        raise ValueError("execute.precise.speed must be in 3..40")
     if prefixes:
         if air.get("speed") != "max" or not isinstance(prefixes, list) or any(not isinstance(v, str) or not v for v in prefixes):
             raise ValueError("air policy needs step_prefixes and speed=max")
@@ -458,11 +465,14 @@ def execute(sess: FlowSession, plan_src=None, console: str | None = None, really
             policy = "air" if MV.is_air(p["steps"][group[0]], prefixes) else "precise"
             if slow_enabled and MV.is_slow(p['steps'][group[0]]):
                 policy = 'slow'
-            if (prefixes or slow_enabled) and hasattr(backend, "execution_policy"):
+            if (prefixes or slow_enabled or precise_speed) and hasattr(backend, "execution_policy"):
                 if policy == 'slow':
                     backend.execution_policy(policy, slow_speed=slow_speed)
                 else:
-                    backend.execution_policy(policy)
+                    if precise_speed:
+                        backend.execution_policy(policy, precise_speed=precise_speed)
+                    else:
+                        backend.execution_policy(policy)
             if len(group) > 1:
                 rows_g, rb = _run_continuous(backend, p, group, None if policy == "air" else st,
                                              correct, grip_rb, tolerance_deg, final_only=policy == "air")
