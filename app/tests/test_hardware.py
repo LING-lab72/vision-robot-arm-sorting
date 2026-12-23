@@ -194,6 +194,32 @@ class HardwareTest(unittest.TestCase):
         self.assertEqual(self.control.speed, before)
         self.assertIsNone(self.hw.state()["lease"])
 
+    def test_speeds_per_waypoint_in_one_submission(self):
+        """2026-12-18: `speeds_deg_s` (the flow's oneshot run): one speed per waypoint, accepted and used."""
+        with self.hw.control("t") as arm:
+            r = arm.move([[90, 95, 10, 5, 95, None], [90, 90, 10, 5, 95, None]], stops=[0],
+                         speeds_deg_s=[10, 30], start_deg=REST)
+            self.assertEqual(r["state"], "done")
+            self.assertEqual(r["reached_deg"], [[90, 95, 10, 5, 95, 30], [90, 90, 10, 5, 95, 30]])
+            self.fails("bad_request", arm.move, [[90, 95, 10, 5, 95, None]], speeds_deg_s=[10, 20])
+            self.fails("bad_request", arm.move, [[90, 95, 10, 5, 95, None]], speeds_deg_s=[99])
+        def dry(speeds):
+            with self.hw.control("t") as arm:
+                body = dict(waypoints_deg=[[90, 95, 10, 5, 95, None], [90, 90, 10, 5, 95, None]], dry=True)
+                if speeds is not None:
+                    body["speeds_deg_s"] = speeds
+                return arm.run(**body)
+        self.assertGreater(dry([10, 30])["seconds"], dry(None)["seconds"])
+
+    def test_a_waypoint_passed_without_a_readback_stays_none(self):
+        """PR #16 review: filling a passed waypoint with the final pose made the flow report a deviation that was
+        never measured. pass_readback=false leaves the waypoint's readback None."""
+        self.control.cfg["motion"]["pass_readback"] = False
+        with self.hw.control("t") as arm:
+            r = arm.move([[90, 95, 10, 5, 95, None], [90, 90, 10, 5, 95, None]], start_deg=REST)
+        self.assertIsNone(r["reached_deg"][0])       # passed through, not read back
+        self.assertIsNotNone(r["reached_deg"][1])    # the last waypoint is a stop
+
     def test_same_request_moves_once(self):
         with self.hw.control("t") as arm:
             a = arm.move([[80, 105, 5, 5, 95, None]], request_id="once")

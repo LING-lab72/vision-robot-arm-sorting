@@ -229,6 +229,17 @@ class StandaloneStepTest(Base):
         scene = dict(objects=[dict(name='weak', kind='block', views=4, score=0.13)])
         self.assertEqual(SP.mark_noise(scene, 3), [])             # 只看视角数：4 >= 3，保留
 
+    def test_mark_noise_drops_an_outline_only_cube_the_detector_never_saw(self):
+        """2026-12-18 实机：纸的远左角被轮廓搜成一个 cube（views None、无颜色、score 0.326），扫描报出 3 块
+        而桌上只有 2 块；检测器一个视角都没看到的轮廓块（弱轮廓）是噪声。score 缺失的老 located.json 仍保留。"""
+        scene = dict(objects=[
+            dict(name='red', kind='block', views=6, score=0.63, colour='red'),
+            dict(name='green', kind='block', views=6, score=0.34),
+            dict(name='corner', kind='block', views=None, score=0.326, colour=None),
+            dict(name='oldfile', kind='block', views=None, score=None),
+        ])
+        self.assertEqual(sorted(SP.mark_noise(scene, 3, 0.3)), ['corner'])
+
     def test_check_only_validates(self):
         self.assertEqual(O.main(["--script", str(ROOT / "config" / "flows" / "sort.yaml"), "--check"]), 0)
 

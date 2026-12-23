@@ -101,9 +101,9 @@ CAPABILITIES: dict[str, dict] = {
         results=["ok", "rejected", "no_destination", "gone", "base"], success=["ok"]),
     "grasp": dict(
         group="grasp", label="抓取", moves=True, block=True, status="ready",
-        help="下探、合爪、抬起（按解算好的路径）", params=dict(motion=P("enum", "动作方式", None, enum=["steps", "continuous"],
+        help="下探、合爪、抬起（按解算好的路径）", params=dict(motion=P("enum", "动作方式", None, enum=["steps", "continuous", "oneshot"],
                                 help="steps：每一步停下、读回核对再走下一步；continuous：合爪、放下前修正之间的各步连成一条轨迹一次发出，"
-                                     "只在张爪处和末尾停（docs/current/42 §4，未上实机）。不填按脚本顶层 motion")),
+                                     "只在张爪处和末尾停；oneshot：每个夹爪之间的移动合成一条轨迹，速度按路点给（2026-12-18）。不填按脚本顶层 motion")),
         results=["done", "failed"], success=["done"]),
     "check": dict(
         group="grasp", label="抓后检查", moves=False, block=True, status="ready",
@@ -119,9 +119,9 @@ CAPABILITIES: dict[str, dict] = {
         help="搬到目标位、松手、回观察位", params=dict(
             correct=P("bool", "放下前修正", True,
                       help="D4/HT04：松手前按读回把块挪到计划位置（planning/correct.py，最多 TRIES 次小步，每步都过规划检查）。默认开；correct: false 用于 R07 的「关修正」对照"),
-            motion=P("enum", "动作方式", None, enum=["steps", "continuous"],
+            motion=P("enum", "动作方式", None, enum=["steps", "continuous", "oneshot"],
                                 help="steps：每一步停下、读回核对再走下一步；continuous：合爪、放下前修正之间的各步连成一条轨迹一次发出，"
-                                     "只在张爪处和末尾停（docs/current/42 §4，未上实机）。不填按脚本顶层 motion")),
+                                     "只在张爪处和末尾停；oneshot：每个夹爪之间的移动合成一条轨迹，速度按路点给（2026-12-18）。不填按脚本顶层 motion")),
         results=["done", "failed"], success=["done"]),
     "release_safely": dict(
         group="grasp", label="安全放下", moves=True, block=True, status="ready",
@@ -162,9 +162,8 @@ CAPABILITIES: dict[str, dict] = {
                     timeout_s=P("num", "超时", 60, min=1, max=3600, unit="s")),
         results=["matched", "timeout", "failed"], success=["matched"]),
     "wait_voice": dict(
-        group="interact", label="等语音", moves=False, block=False, status="unavailable",
-        needs="语音识别目前不可用：板上收音与识别进程未接，/api/interact/voice 只有调试输入",
-        help="等识别到含指定词的一句话，超时给 timeout",
+        group="interact", label="等语音", moves=False, block=False, status="ready",
+        help="等识别到含指定词的一句话（读 /api/interact 的 recent），超时给 timeout",
         params=dict(words=P("str", "指令词", "开始", required=True, help="多个词用 / 分隔"),
                     timeout_s=P("num", "超时", 60, min=1, max=3600, unit="s")),
         results=["matched", "timeout", "failed"], success=["matched"]),
@@ -183,7 +182,6 @@ CAPABILITIES: dict[str, dict] = {
         results=["done", "failed"], success=["done"]),
     "say": dict(
         group="signal", label="语音播报", moves=False, block=False, status="unavailable",
-        needs="语音目前不可用：板上音频输出与播报未核对、未接",
         help="板上扬声器播报一句话",
         params=dict(text=P("str", "内容", "", required=True)),
         results=["done", "failed"], success=["done"]),
@@ -218,7 +216,7 @@ CONTROL = {
     "stop": dict(keys=["stop", "note"], label="停止流程", help="整个流程到此为止，值是原因"),
 }
 TOP_KEYS = ["name", "title", "description", "version", "speed", "motion", "stop_after_alarms", "steps"]
-MOTIONS = ["steps", "continuous"]   # top-level `motion`: how grasp / place send their steps (flow/moves.py)
+MOTIONS = ["steps", "continuous", "oneshot"]   # top-level `motion`: how grasp / place send their steps (flow/moves.py)
 RECORDS = ["sorted", "missed", "skipped"]
 THEN = ["skip_block", "stop", "continue"]
 ORDERS = ["reach", "scene", "stack_plan"]

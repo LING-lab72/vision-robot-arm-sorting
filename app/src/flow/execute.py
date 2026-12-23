@@ -89,7 +89,8 @@ class DryRun:
             self.pose[5] = j6
         return f"preclose {preclose_j6}, grip" if preclose_j6 is not None else str(action or f"jog J6 to {round(j6)}")
 
-    def trajectory(self, waypoints, stops=(), speed_deg_s=None, settle: dict | None = None) -> dict:
+    def trajectory(self, waypoints, stops=(), speed_deg_s=None, settle: dict | None = None,
+                   speeds_deg_s=None) -> dict:
         out = []
         for w in waypoints:
             if any(v is not None for v in w[:5]):
@@ -150,10 +151,13 @@ class Hardware:
         self._run(dict(waypoints_deg=[[None] * 5 + [float(j6)]], speed_deg_s=speed_deg_s))
         return f"jog J6 to {round(j6)}"
 
-    def trajectory(self, waypoints, stops=(), speed_deg_s: float | None = None, settle: dict | None = None) -> dict:
-        """The whole run as one submission; the board stops at `stops` and settles at the end."""
-        return self._run(dict(waypoints_deg=[list(w) for w in waypoints], stops=list(stops) or None,
-                              speed_deg_s=speed_deg_s, settle=settle))
+    def trajectory(self, waypoints, stops=(), speed_deg_s: float | None = None, settle: dict | None = None,
+                   speeds_deg_s: list | None = None) -> dict:
+        """The whole run as one submission; the board stops at `stops` and settles at the end.
+        `speeds_deg_s` (oneshot): one deg/s per waypoint (motion/run `speeds_deg_s`)."""
+        r = self._run(dict(waypoints_deg=[list(w) for w in waypoints], stops=list(stops) or None,
+                           speed_deg_s=speed_deg_s, settle=settle, speeds_deg_s=list(speeds_deg_s) if speeds_deg_s is not None else None))
+        return dict(r, reached=list(r.get("reached_deg") or []))
 
     def grip_result(self) -> str | None:
         return self._grip
@@ -184,8 +188,30 @@ def board_settle(st: dict) -> dict:
     return dict(threshold_deg=float(st["settle_deg"]), extra_deg=extra, tries=tries)
 
 
-def _speed_deg_s(policy: str, backend, slow_speed: float | None, given: float | None) -> float:
-    """The °/s of one submission: `given`, else the policy's own (air: the board's maximum, slow: its setting)."""
+STACK_SETTLE_DEG = 1.0        # a plan that stacks on another block holds the readback tighter (2026-12-18)
+STACK_SETTLE_TRIES = 3
+
+
+def settle_for(plan: dict, st: dict | None) -> dict | None:
+    """A stack plan aims at a 3 cm top: the general settle (execute.settle_deg 2.5, 2026-12-11) let a 2 deg J2
+    stop-short (8 mm at the block) stand and the block was set down 8 mm into the base instead of on its top
+    (2026-12-18 实机叠塔). A plan with `to.stack_on` settles to STACK_SETTLE_DEG with more tries; everything else
+    keeps the configured settle."""
+    if st is None:
+        return None
+    to = ((plan.get("task") or {}).get("to") or {})
+    if "stack_on" not in to:
+        return st
+    return dict(st, threshold_deg=min(float(st.get("threshold_deg", 2.5)), STACK_SETTLE_DEG),
+                tries=max(int(st.get("tries", 2)), STACK_SETTLE_TRIES))
+
+
+def _speed_deg_s(policy: str, backend, slow_speed: float | None, given: float | None,
+                 precise_speed: float | None = None) -> float:
+    """The °/s of one submission: `given`, else the policy's own (air: the board's maximum, slow: its setting,
+    precise: execute.precise.speed, the PR #16 review point)."""
+    if policy == "precise" and precise_speed is not None:
+        return float(precise_speed)
     if given is not None:
         return float(given)
     if policy == "slow":
@@ -193,6 +219,26 @@ def _speed_deg_s(policy: str, backend, slow_speed: float | None, given: float | 
     if policy == "air" and hasattr(backend, "max_speed_deg_s"):
         return float(backend.max_speed_deg_s())
     return SPEED_DEG_S
+
+
+def _oneshot_speeds(steps, group, backend, prefixes, slow_enabled, slow_speed, given,
+                    precise_speed: float | None = None) -> list[float]:
+    """One speed per waypoint of a `oneshot` run (motion/run `speeds_deg_s`): the slow_descend setting, the board's
+    maximum for an air leg, execute.precise.speed / `given` (the script's speed) / SPEED_DEG_S for the rest. Unlike
+    the steps/continuous modes the policies still apply when the script sets a speed: the slow descent rides with
+    the fast legs."""
+    out = []
+    for i in group:
+        pol = MV.policy(steps[i], prefixes, slow_enabled)
+        if pol == "slow":
+            out.append(float(slow_speed))
+        elif pol == "air" and hasattr(backend, "max_speed_deg_s"):
+            out.append(float(backend.max_speed_deg_s()))
+        elif precise_speed is not None:
+            out.append(float(precise_speed))
+        else:
+            out.append(float(given) if given is not None else SPEED_DEG_S)
+    return out
 
 
 @stage("execute")
@@ -243,20 +289,32 @@ def execute(sess: FlowSession, plan_src=None, url: str | None = None, really: bo
         # `--set execute.correct=false` 关掉，就能和开着修正跑同一条计划做对照（R07 的对照组）。
         raw = settings.get("correct", True)
         correct = bool(raw.get("enabled", True)) if isinstance(raw, dict) else bool(raw)
-    groups = MV.runs(p["steps"], chosen, motion, correct)
+    oneshot = motion == "oneshot"
     air = settings.get("air", {})
     slow = settings.get('slow_descend', {})
     slow_enabled = slow.get('enabled', False)
     slow_speed = slow.get('speed_deg_s', 8)
     if slow_enabled and (isinstance(slow_speed, bool) or not isinstance(slow_speed, (int, float)) or not 3 <= slow_speed <= 40):
         raise ValueError('slow_descend.speed_deg_s must be in 3..40')
+    precise = (settings.get('precise') or {}).get('speed')
+    if precise is not None and (isinstance(precise, bool) or not isinstance(precise, (int, float)) or not 3 <= precise <= 40):
+        raise ValueError('precise.speed must be in 3..40')
     prefixes = air.get("step_prefixes", []) if air.get("enabled", False) else []
     if prefixes:
         if air.get("speed") != "max" or not isinstance(prefixes, list) or any(not isinstance(v, str) or not v for v in prefixes):
             raise ValueError("air policy needs step_prefixes and speed=max")
-        groups = MV.policy_runs(p["steps"], chosen, motion, correct, prefixes)
-    if slow_enabled:
-        groups = MV.policy_runs(p['steps'], chosen, motion, correct, prefixes, slow=True)
+    if oneshot:
+        # 2026-12-18: one trajectory per run of moves, speed per waypoint (motion/run `speeds_deg_s`): no run
+        # boundary (and no settle/readback) at an air/precise/slow speed change inside a pick or place; the pick's
+        # `open` goes before the approach (moves.MV.oneshot_order).
+        chosen = MV.oneshot_order(p["steps"], chosen)
+        groups = MV.runs(p["steps"], chosen, "oneshot", correct)
+    else:
+        groups = MV.runs(p["steps"], chosen, motion, correct)
+        if prefixes:
+            groups = MV.policy_runs(p["steps"], chosen, motion, correct, prefixes)
+        if slow_enabled:
+            groups = MV.policy_runs(p['steps'], chosen, motion, correct, prefixes, slow=True)
     if backend is None:
         if not really:
             backend = DryRun(start + [float(p["task"].get("start_j6", 30))])
@@ -264,7 +322,7 @@ def execute(sess: FlowSession, plan_src=None, url: str | None = None, really: bo
             client = client or Client(url)
             _confirm_onsite(client, confirm, f"execute {len(p['steps'])} steps")
             backend = Hardware(client=client, owner=owner)
-    st = None if settle is False else board_settle(settle_settings(settle if isinstance(settle, dict) else None))
+    st = None if settle is False else settle_for(p, board_settle(settle_settings(settle if isinstance(settle, dict) else None)))
     log_name = "execution.jsonl"
     result = dict(backend=backend.name, steps=len(chosen), done=0, ok=False, stopped=None,
                   phases=list(phases) if phases else None, motion=motion)
@@ -287,15 +345,26 @@ def execute(sess: FlowSession, plan_src=None, url: str | None = None, really: bo
             if stop_after is not None:
                 group = group[:stop_after - n]
             policy = "air" if MV.is_air(p["steps"][group[0]], prefixes) else "precise"
-            if slow_enabled and p['steps'][group[0]].get('name') == 'descend slow':
+            if slow_enabled and MV.is_slow(p["steps"][group[0]]):
                 policy = 'slow'
-            speed = _speed_deg_s(policy, backend, slow_speed, speed_deg_s)
+            oneshot_speeds = None
+            if oneshot:
+                oneshot_speeds = _oneshot_speeds(p["steps"], group, backend, prefixes, slow_enabled,
+                                                 slow_speed, speed_deg_s, precise)
+                speed = oneshot_speeds[0]
+            else:
+                speed = _speed_deg_s(policy, backend, slow_speed, speed_deg_s, precise)
             if len(group) > 1:
-                rows_g, rb = _run_continuous(backend, p, group, None if policy == "air" else st,
-                                             correct, grip_rb, tolerance_deg, speed)
-                for row in rows_g:
-                    row["execution_policy"] = policy
-                    row["speed_deg_s"] = speed
+                rows_g, rb = _run_continuous(backend, p, group, None if (policy == "air" and not oneshot) else st,
+                                             correct, grip_rb, tolerance_deg,
+                                             speed_deg_s=None if oneshot else speed, speeds_deg_s=oneshot_speeds)
+                for k, row in enumerate(rows_g):
+                    if oneshot:
+                        row["execution_policy"] = MV.policy(p["steps"][row["i"]], prefixes, slow_enabled)
+                        row["speed_deg_s"] = oneshot_speeds[k]
+                    else:
+                        row["execution_policy"] = policy
+                        row["speed_deg_s"] = speed
                     sess.append(log_name, row)
                     rows.append(row)
                 bad = next((row for row in rows_g if "problem" in row), None)
@@ -330,8 +399,27 @@ def execute(sess: FlowSession, plan_src=None, url: str | None = None, really: bo
                         sent = backend.gripper(s.get("action"), s["command"][5], speed_deg_s=speed, **kwargs)
                         resend = dict(j6_before=j6_before, j6_after_first=j6_after, first_sent=first_sent,
                                       j6_after_resend=backend.readback()[5])
+                        last = resend["j6_after_resend"]
+                        if j6_before is not None and last is not None and abs(last - j6_before) < 1.0:
+                            # 2026-12-18 (stack run 15:55; the 2026-09-25 session): J6 sometimes ignores a big
+                            # jump from the open value and reads back 29 both times; small J6 jogs wake the
+                            # servo (09-25: +5 deg x3, then the grip closed to 129). A jog that does not move
+                            # either means the servo is not answering: leave it to `check` to report the jam.
+                            woke = []
+                            for _ in range(3):
+                                before = backend.readback()[5]
+                                backend.gripper("wake", (before if before is not None else j6_before) + 5)
+                                after = backend.readback()[5]
+                                woke.append([before, after])
+                                if before is None or after is None or abs(after - before) < 1.0:
+                                    break
+                            resend["wake_jogs"] = woke
+                            if woke and woke[-1][0] is not None and woke[-1][1] is not None \
+                                    and abs(woke[-1][1] - woke[-1][0]) >= 1.0:
+                                sent = backend.gripper(s.get("action"), s["command"][5], speed_deg_s=speed, **kwargs)
+                                resend["j6_after_wake_grip"] = backend.readback()[5]
             rb = backend.readback()
-            if correct and s["kind"] == "move" and s["plan"] == "place" and s["name"] == "lower":
+            if correct and s["kind"] == "move" and MV.ends_run(p["steps"], i, correct):
                 rb, fix = _correct_held(backend, p, s["command"], rb, grip_rb)
             if s.get("action") == "grip":
                 grip_rb = rb              # where the pads really closed: the held block's model is rebuilt from it
@@ -381,19 +469,21 @@ def execute(sess: FlowSession, plan_src=None, url: str | None = None, really: bo
 
 
 def _run_continuous(backend, p: dict, group: Sequence[int], st: dict | None, correct: bool, grip_rb,
-                    tolerance_deg: float, speed_deg_s: float | None = None) -> tuple[list[dict], list]:
+                    tolerance_deg: float, speed_deg_s: float | None = None,
+                    speeds_deg_s: list | None = None) -> tuple[list[dict], list]:
     """One run of steps as one submission (flow/moves.py); the board settles at its end, then the set-down is
-    corrected. Returns (rows, readback at the end)."""
+    corrected. `speeds_deg_s` (oneshot): one deg/s per waypoint. Returns (rows, readback at the end)."""
     began = time.time()
     steps = [p["steps"][i] for i in group]
     stop_at = MV.stops(p["steps"], group)
-    rec = backend.trajectory([MV.waypoint(s) for s in steps], stop_at, speed_deg_s=speed_deg_s, settle=st)
+    rec = backend.trajectory([MV.waypoint(s) for s in steps], stop_at, speed_deg_s=speed_deg_s, settle=st,
+                             **({"speeds_deg_s": speeds_deg_s} if speeds_deg_s is not None else {}))
     reached = list(rec.get("reached") or [])
     fixes = list(rec.get("settle") or [])
     rb = backend.readback()
     last = steps[-1]
     fix = None
-    if correct and last["kind"] == "move" and last["plan"] == "place" and last["name"] == "lower":
+    if correct and last["kind"] == "move" and MV.ends_run(p["steps"], group[-1], correct):
         rb, fix = _correct_held(backend, p, last["command"], rb, grip_rb)
     seconds = round(time.time() - began, 2)
     rows = []

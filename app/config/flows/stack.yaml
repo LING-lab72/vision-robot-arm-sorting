@@ -9,6 +9,7 @@
 name: stack
 title: 叠积木（预设动作）
 description: v4 两层先摆塔底 (+3,18.5)、供块 (-9,18.5) 地图 cm，相隔 12 cm；扫描后最近块作塔底，逐块叠放（上限 3 层）；未实机验收
+motion: oneshot     # 2026-12-18：夹爪之间一条连续轨迹（速度按路点给），不再每步停下
 speed: 20
 stop_after_alarms: 2
 steps:

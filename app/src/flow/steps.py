@@ -167,6 +167,24 @@ def readback(ctx: Context) -> list:
     return [float(v) for v in client(ctx).state()["readback_deg"]]
 
 
+def _feedback(ctx: Context, colour: str | None = None, beep_ms: int | None = None) -> None:
+    """LED / buzzer feedback of the flow (2026-12-23, user): scan yellow, grasp held green + one short beep,
+    grasp failed red. Best effort: no signal (dry run, a test backend without it) must not fail the step."""
+    try:
+        backend = ctx.make_backend()
+        if backend is not None and hasattr(backend, "signal"):
+            if colour is not None:
+                backend.signal("/api/led", {"colour": colour})
+            if beep_ms is not None:
+                backend.signal("/api/beep", {"ms": int(beep_ms)})
+            return
+        if not ctx.really:
+            return
+        client(ctx).signal(led=colour, beep_ms=beep_ms)
+    except Exception:                                 # noqa: BLE001  (feedback never fails a step)
+        pass
+
+
 def require_empty_gripper(ctx: Context) -> float | None:
     """Refuse to start while a block is in the fingers; returns the J6 readback (None: nothing to ask, a dry run).
 
@@ -244,6 +262,7 @@ def blocks(scene: dict) -> list[dict]:
 
 
 SCORE_VIEWS = 5     # mark_noise: from this many views a detection is a block whatever its detector score
+OUTLINE_ONLY_SCORE = 0.4   # mark_noise: an outline-only cube (no detector view at all) below this is noise (2026-12-18)
 
 
 def mark_noise(scene: dict, min_views: int, min_score: float = 0.0) -> list[str]:
@@ -268,7 +287,13 @@ def mark_noise(scene: dict, min_views: int, min_score: float = 0.0) -> list[str]
         too_few = bool(min_views) and v is not None and v < min_views
         too_weak = (bool(min_score) and s is not None and s < min_score
                     and (v is None or v < SCORE_VIEWS))
-        if too_few or too_weak:
+        # 2026-12-18 实机 (hw1218): the outline search squared up the paper's far-left corner into a cube at
+        # map (-11.8, 20.2): score 0.33, colour None, no sticker and the detector saw it in no view at all
+        # (views None) -- the located() "views" only counts detector boxes. It was routed as b3 when the
+        # scan found only two real blocks (both seen by the detector in 6 views, outline 0.63 / 0.34).
+        # An outline-only cube the detector never saw, with no colour and a weak outline, is noise.
+        outline_only = (v is None and not o.get("colour") and s is not None and s < OUTLINE_ONLY_SCORE)
+        if too_few or too_weak or outline_only:
             o["noise"] = True
             out.append(o["name"])
     return out
@@ -435,6 +460,7 @@ def scan(ctx: Context, bins: str | None = None, source: str | None = None, refin
         if not ctx.really:
             raise RuntimeError("scan moves the arm: run with --really (or give `source:` a located.json)")
         require_empty_gripper(ctx)
+    _feedback(ctx, colour="yellow")      # 2026-12-23: scanning = yellow LED
     ctx.scans += 1
     # `--step scan` starts a fresh Context each call (scans = 0): without this the second scan of a session wrote
     # into scan_01 and overwrote the first one's views (2026-12-03 实机 hw1203pm_ht09).
@@ -624,6 +650,7 @@ def grasp(ctx: Context, motion: str | None = None, **_) -> Outcome:
     r = _execute(ctx, ("pick",), grip_must_hold=False, motion=motion)
     ctx.block_session().save("grasp.json", r)
     if not r["ok"]:
+        _feedback(ctx, colour="red")
         return Outcome("failed", f"抓取中途停止：{r['stopped']}", dict(stopped=r["stopped"]))
     return Outcome("done", f"抓取 {r['done']} 步完成")
 
@@ -643,18 +670,23 @@ def check(ctx: Context, slip_deg: float = SLIP_DEG, **_) -> Outcome:
     rows = g.get("rows", [])
     grip = next((r for r in rows if r.get("kind") == "gripper" and "grip_result" in r), None)
     if grip is None:
+        _feedback(ctx, colour="red")
         return Outcome("empty", "抓取记录里没有合爪这一步")
     result = grip["grip_result"]
     at_grip = grip["readback"][5]
     after = rows[-1]["readback"][5] if rows else at_grip
     data = dict(grip_result=result, j6_at_grip=at_grip, j6_after_lift=after)
     if result == "not_closed":
+        _feedback(ctx, colour="red")
         return Outcome("jammed", f"夹爪没有合拢（读回 {at_grip}°）", data)
     if result not in ("holding", "dry-run"):
         _remember_failed_jaw(ctx)
+        _feedback(ctx, colour="red")
         return Outcome("empty", f"空爪（读回 {at_grip}°）", data)
     if at_grip is not None and after is not None and after - at_grip >= slip_deg:
+        _feedback(ctx, colour="red")
         return Outcome("slipped", f"抬起时滑脱（{at_grip}° → {after}°）", data)
+    _feedback(ctx, colour="green", beep_ms=120)       # 2026-12-23: a held grasp = green + one beep
     return Outcome("holding", f"夹住（读回 {at_grip}°）", data)
 
 

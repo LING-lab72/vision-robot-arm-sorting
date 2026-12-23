@@ -24,7 +24,7 @@ from params import compute  # noqa: E402
 KEEP = 200
 KINDS = ("waypoints_deg", "gripper", "j6_deg")
 FIELDS = {"request_id", "owner", "start_deg", "start_tolerance_deg", "stops", "speed_deg_s", "settle", "preclose_deg",
-          "dry", "note", *KINDS}
+          "dry", "note", *KINDS, "speeds_deg_s"}
 
 
 def _number(v) -> bool:
@@ -168,8 +168,7 @@ class Motion:
             raise _as_error(exc) from exc
 
     # ---- moves -----------------------------------------------------------------------------------------
-    @staticmethod
-    def _check(body: dict) -> None:
+    def _check(self, body: dict) -> None:
         unknown = set(body) - FIELDS
         if unknown:
             raise HardwareError("bad_request", f"不认识的字段：{', '.join(sorted(unknown))}")
@@ -179,6 +178,19 @@ class Motion:
             raise HardwareError("bad_request", f"{' / '.join(KINDS)} 必须且只能给一个")
         if body.get("j6_deg") is not None and not _number(body["j6_deg"]):
             raise HardwareError("bad_request", "j6_deg 必须是数字")
+        sp = body.get("speeds_deg_s")
+        if sp is not None:
+            # 2026-12-18: one speed per waypoint inside one submission (the flow's `oneshot` run): the slow
+            # descent rides with the fast transit legs. None keeps the submission's speed (or the default).
+            wp = body.get("waypoints_deg")
+            lo, hi = self.control.speed_limits[0], self.control.speed_limits[1]
+            if not isinstance(wp, list) or not isinstance(sp, list) or len(sp) != len(wp):
+                raise HardwareError("bad_request", "speeds_deg_s 须与 waypoints_deg 等长")
+            for v in sp:
+                if v is None:
+                    continue
+                if not _number(v) or not lo <= v <= hi:
+                    raise HardwareError("bad_request", f"speeds_deg_s 每一项须为 null 或 {lo}–{hi} 的数字")
         st = body.get("settle")
         if st is not None and (not isinstance(st, dict) or set(st) - {"threshold_deg", "extra_deg", "tries"}
                                or not all(_number(v) and v >= 0 for v in st.values())):
@@ -238,7 +250,7 @@ class Motion:
             raise HardwareError("bad_request", "夹爪动作没有 dry；用 j6_deg")
         self._check_start(body)
         try:
-            p = self.control.plan_trajectory(self._targets(body), body.get("stops"))
+            p = self.control.plan_trajectory(self._targets(body), body.get("stops"), body.get("speeds_deg_s"))
         except ValueError as exc:
             raise HardwareError("limit", str(exc)) from exc
         return dict(dry=True, poses_deg=p["poses"], segments=p["segments"], seconds=p["seconds"])
@@ -262,8 +274,10 @@ class Motion:
                 job.reached = [s["pose"]]
                 job.grip = (s["grip"] or {}).get("result")
             else:
-                s = add(c.trajectory(owner, self._targets(body), body.get("stops")))
-                job.reached = [r if r is not None else s["pose"] for r in s["trajectory"]["reached"]]
+                s = add(c.trajectory(owner, self._targets(body), body.get("stops"), body.get("speeds_deg_s")))
+                # a passed-through waypoint the controller did not read back stays None: filling it with the final
+                # pose made the flow see a deviation it never measured (anweat on PR #16, 2026-12-17)
+                job.reached = list(s["trajectory"]["reached"])
                 if body.get("settle") and body.get("waypoints_deg") is not None and s["trajectory"]["poses"]:
                     self._settle(job, s["trajectory"]["poses"][-1], add)
             job.state = "done"

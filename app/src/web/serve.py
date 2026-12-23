@@ -61,13 +61,13 @@ import arm_mesh as AM  # noqa: E402   整臂网格与每段姿态（T12）；num
 WEB = Path(__file__).resolve().parent
 
 MODES = ("manual", "preset", "auto")
-PRESETS = ("dance", "stack", "carry")   # 预设动作 = config/flows/<名字>.yaml 流程脚本（三份都有，2026-11-21）
+PRESETS = ("dance", "stack", "carry", "scan")   # 预设动作 = config/flows/<名字>.yaml 流程脚本（2026-12-18 加 scan）
 SOURCES = ("web", "mobile", "voice", "gesture", "timer", "button")
 CMDS = ("start", "stop", "set_mode", "run_preset", "set_joints", "move_to", "unlock_bin",
         "enable", "gripper", "heartbeat", "takeover", "speed", "drive", "goto", "flow_step", "alarm_ack", "release",
         "run_script", "listen", "led", "beep")
 FLOW_STEPS = ("scan", "relocate", "plan", "grasp", "check", "retry", "back_off", "place", "verify", "home")
-FLOW_SCRIPT = "config/flows/sort.yaml"
+FLOW_SCRIPT = os.environ.get("ARM_FLOW_SCRIPT") or "config/flows/sort.yaml"
 MOTION_CMDS = ("start", "run_preset", "set_joints", "move_to", "unlock_bin", "gripper", "drive", "goto")
 CLIENT_LEASE_S = 2.5     # the gateway keeps the console lease only while a page heartbeats this recently
 GRIPPER_ACTIONS = ("grip", "open", "wide")
@@ -459,6 +459,9 @@ class State:
         self.interaction = I.Interaction(execute=self.run_command, pass_source=True)
         self.listener = None                     # 识别端子进程（src/interact/bridge.py listen）
         self.listener_out: Path | None = None
+        self._speech = None                      # WeNet 模型，第一次 WAV 转写时加载（src/audio/asr.py）
+        self._speech_lock = threading.Lock()
+        self._asr_pool = None                    # 单线程跑 WeNet（Ascend 会话属于创建它的线程）
 
     def console_sim(self) -> bool:
         """控制台是不是仿真：看它回读里自报的 mode（teleop/core.py：simulation / hardware），与
@@ -644,7 +647,81 @@ class State:
         self.append(dict(t=time.time(), event="stopped", reason=f"{source} 下发停止"))
         self.arm_off()
         self.stop_flow()
+        if self.hardware:
+            try:                                  # the flow's execution side: stop the hardware service too
+                from hardware.client import Client
+                Client(self.hardware).stop()
+            except Exception:                     # noqa: BLE001
+                pass
         if self.console is not None:
+            try:
+                self.console.stop()
+            except ValueError:
+                pass
+
+    def transcribe(self, wav: bytes) -> str:
+        """A 16 kHz mono 16-bit WAV -> text, on the board's WeNet model (loaded once, one request at a time).
+        2026-12-18: the board's microphone captures no sound (docs/current/54 §3.5), so the PC records and
+        posts the WAV here; the text then goes through the same /api/interact/voice path as a debug sentence."""
+        import io
+        import wave
+        try:
+            with wave.open(io.BytesIO(wav), "rb") as w:
+                fmt = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+                frames = w.getnframes()
+        except Exception as exc:                  # noqa: BLE001
+            raise ValueError("无法解析 WAV（要 16 kHz 单声道 16 位）") from exc
+        if fmt[0] != 1 or fmt[1] != 2 or not 8000 <= fmt[2] <= 48000:
+            raise ValueError(f"WAV 格式不对（要单声道 16 位，8–48 kHz；收到 {fmt[2]} Hz {fmt[0]} ch {fmt[1] * 8} bit）"
+                             " —— 模型会自己重采样到 16 kHz")
+        if not 0 < frames:
+            raise ValueError("WAV 是空的")
+        # 2026-12-23: the Ascend / ais_bench session (WeNet) belongs to the thread that created it; a second
+        # request on another HTTP thread failed with "ctx is NULL / ACL general failure". One worker thread does
+        # the load and every transcription, one at a time.
+        with self._speech_lock:
+            if self._asr_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self._asr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
+            return self._asr_pool.submit(self._transcribe_one, wav).result()
+
+    def _transcribe_one(self, wav: bytes) -> str:
+        if self._speech is None:
+            sys.path.insert(0, str(ROOT / "src" / "audio"))
+            import asr
+            self._speech = asr.load()
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "voice.wav"
+            path.write_bytes(wav)
+            return self._speech.transcribe(str(path)) or ""
+
+    def _with_console(self, fn):
+        """Run one motion command on the console with the lease kept alive while it runs: the console's lease is
+        2 s and voice commands may arrive with no page open to heartbeat (docs/current/32 §1.2). The console is
+        stopped on the way out."""
+        if not self.motion_lock.acquire(blocking=False):
+            raise ValueError("上一条运动指令还在执行")
+        stop = threading.Event()
+
+        def beat():
+            while not stop.wait(0.5):
+                try:
+                    self.console.heartbeat()
+                except Exception:            # noqa: BLE001
+                    return
+
+        thread = None
+        try:
+            self.console.enable()
+            thread = threading.Thread(target=beat, daemon=True)
+            thread.start()
+            return fn()
+        finally:
+            stop.set()
+            if thread is not None:
+                thread.join(timeout=1)
+            self.motion_lock.release()
             try:
                 self.console.stop()
             except ValueError:
@@ -660,6 +737,18 @@ class State:
             if not r.get("ok"):
                 raise ValueError(r.get("error") or "启动失败")
             return "已启动一整轮分拣"
+        if command == "home":
+            if self.flow and self.flow.poll() is None:
+                raise ValueError("流程正在运行，回位交给流程")
+            if self.console is not None:
+                self._with_console(lambda: self.console.goto(named="observe_v1"))
+            elif self.hardware:
+                from flow.constants import OBSERVE
+                self._hardware_arm(lambda arm: arm.move([list(OBSERVE) + [None]],
+                                                        settle=dict(threshold_deg=1.5, extra_deg=3, tries=2)))
+            else:
+                raise ValueError("未接控制台或硬件服务")
+            return "已回观察位"
         if command == "run_preset":
             if preset not in PRESETS or self.scripts.get(preset) is None:
                 raise NotImplementedError(f"预设动作“{preset}”还没有写成流程脚本（config/flows/{preset}.yaml）")
@@ -668,23 +757,29 @@ class State:
                 raise ValueError(r.get("error") or "启动失败")
             return f"已开始预设动作 {preset}"
         if command == "gripper":
-            if self.console is None:
-                raise ValueError("未接控制台")
             if self.flow and self.flow.poll() is None:
                 raise ValueError("流程正在运行，夹爪交给流程")
-            if not self.motion_lock.acquire(blocking=False):
-                raise ValueError("上一条运动指令还在执行")
-            try:
-                self.console.enable()
-                self.console.gripper(preset)
-            finally:
-                self.motion_lock.release()
-                try:
-                    self.console.stop()
-                except ValueError:
-                    pass
+            if self.console is not None:
+                self._with_console(lambda: self.console.gripper(preset))
+            elif self.hardware:
+                self._hardware_arm(lambda arm: arm.gripper(preset))
+            else:
+                raise ValueError("未接控制台或硬件服务")
             return f"夹爪 {preset}"
         raise ValueError(f"未知指令 {command}")
+
+    def _hardware_arm(self, fn):
+        """Run one motion command through the /api/v1 hardware service (2026-12-18: in the hardware-service setup
+        the old console, which `home` and the gripper used, is not running)."""
+        if not self.motion_lock.acquire(blocking=False):
+            raise ValueError("上一条运动指令还在执行")
+        try:
+            from hardware.client import Client
+            client = Client(self.hardware)
+            with client.control("gateway") as arm:
+                return fn(arm)
+        finally:
+            self.motion_lock.release()
 
     def start_listener(self, voice: bool = False) -> dict:
         """识别端常驻进程（src/interact/bridge.py listen）：腕部相机逐帧手势（可选录音识别），结果回报本服务。"""
@@ -923,6 +1018,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail("没有这个接口", status=404)
         except ValueError as exc:                # 输入不合法（label 不在四类、confidence 不在 0–1）
             return self._fail(str(exc), status=409)
+
+    def _voice_wav(self):
+        """POST /api/interact/wav：电脑录的 WAV（16 kHz 单声道 16 位）→ 板上 WeNet 转写 → 同一条指令判定。
+        2026-12-18：板上麦克风收不到声音，电脑录音后送来识别；返回与 /api/interact/voice 相同的结果，另带 text。"""
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc != self.headers.get("Host", ""):
+            return self._fail("跨源写操作被拒绝", status=403)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if not 0 < n <= 1024 * 1024:
+            return self._fail("WAV 太长或为空")
+        wav = self.rfile.read(n)
+        try:
+            text = self.state.transcribe(wav)
+        except ValueError as exc:
+            return self._fail(str(exc), status=409)
+        except Exception as exc:                  # noqa: BLE001  (no WeNet / ais_bench / model here)
+            return self._fail(f"转写失败：{type(exc).__name__}: {exc}", status=503)
+        try:
+            if not getattr(self.state.interaction, "armed", False):
+                self.state.interact("/api/interact/arm", {"armed": True})   # 2026-12-23: page voice arms itself
+            result = self.state.interact("/api/interact/voice", {"text": text})
+        except ValueError as exc:
+            return self._fail(str(exc), status=409)
+        return self._send(dict(result, text=text))
 
     def _fail(self, message, status=400, **extra):
         self._send(dict(ok=False, error=message,
@@ -1168,6 +1290,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if not self._authorized():
             return self._fail("token 无效", status=401)
+        if url.path == "/api/interact/wav":
+            return self._voice_wav()
         if url.path not in ("/api/cmd", "/api/timers") and not url.path.startswith(("/api/interact/", "/api/scripts/")):
             return self._fail("没有这个接口", status=404)
         if not self._write_allowed():
@@ -1441,6 +1565,9 @@ def main(argv=None) -> int:
                         help="跑编排器的命令（它要 numpy/opencv/onnxruntime），如 "
                              "\"uv run --with 'opencv-python<5' --with numpy --with onnxruntime python\"；默认本解释器")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--https-port", type=int, default=8443,
+                        help="同一个服务再开一个 HTTPS 端口（自签证书 data/web/tls/cert.pem+key.pem；0 关闭）。"
+                             "浏览器只在 https 或 localhost 下给麦克风，网页语音要用它")
     parser.add_argument("--lan", action="store_true", help="监听所有网卡，手机可访问（强制开启 token 鉴权）")
     parser.add_argument("--token", help="开启简单鉴权，请求带 X-Token 或 ?token=")
     args = parser.parse_args(argv)
@@ -1482,6 +1609,17 @@ def main(argv=None) -> int:
     server.state = state                                        # type: ignore[attr-defined]
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     print(f"对外服务 http://{host}:{args.port}/   日志 {state.log_path}")
+    https = None
+    cert, key = ROOT / "data" / "web" / "tls" / "cert.pem", ROOT / "data" / "web" / "tls" / "key.pem"
+    if args.https_port and cert.is_file() and key.is_file():
+        import ssl as _ssl
+        https = Server(("0.0.0.0" if args.lan else "127.0.0.1", args.https_port), Handler)
+        https.state = state                                     # type: ignore[attr-defined]
+        _ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+        _ctx.load_cert_chain(str(cert), str(key))
+        https.socket = _ctx.wrap_socket(https.socket, server_side=True)
+        threading.Thread(target=https.serve_forever, daemon=True).start()
+        print(f"HTTPS https://{host}:{args.https_port}/ （自签证书 data/web/tls/；浏览器首次要信任一次）")
     if console is not None:
         print(f"控制台 {console.target}（运动指令转发过去，由它把关限位与禁区）")
     else:
@@ -1498,6 +1636,9 @@ def main(argv=None) -> int:
         print("\n已停止")
     finally:
         server.server_close()
+        if https is not None:
+            https.shutdown()
+            https.server_close()
     return 0
 
 

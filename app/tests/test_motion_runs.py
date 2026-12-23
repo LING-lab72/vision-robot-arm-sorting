@@ -42,10 +42,11 @@ class TrajectoryTest(unittest.TestCase):
         arm = LagArm(lag)
         return Controller(self.tmp.name, arm), arm
 
-    def run_traj(self, c, waypoints, stops=()):
+    def run_traj(self, c, waypoints, stops=(), speeds=None):
         sleeps = []
         with patch("core.time.sleep", side_effect=lambda s: sleeps.append(s)):
-            out = c.trajectory("a", waypoints, list(stops))
+            out = (c.trajectory("a", waypoints, list(stops)) if speeds is None
+                   else c.trajectory("a", waypoints, list(stops), speeds))
         return out, sleeps
 
     def test_passes_through_without_the_settle_and_stops_where_asked(self):
@@ -85,6 +86,29 @@ class TrajectoryTest(unittest.TestCase):
         self.assertEqual(arm2.commands[-1][:4], [90, 125, 5, 5])
         self.assertEqual(out["trajectory"]["stops"], [1])
 
+    def test_a_speed_per_waypoint_changes_the_segment_timing(self):
+        """oneshot (2026-12-18): a slow leg rides inside one trajectory with the fast legs."""
+        from motion_policy import motion_for
+        c, arm = self.controller()
+        slow = motion_for(10, c.base_cfg["motion"])
+        fast = motion_for(40, c.base_cfg["motion"])
+        out, sleeps = self.run_traj(c, [[90, 115, 5, 5, None, None], [90, 125, 5, 5, None, None]],
+                                    speeds=[10, 40])
+        # leg 0 (to 90,115) at 10 deg/s: fine segments, passing sleeps; leg 1 at 40 deg/s: one coarse segment + settle
+        passing = (slow["segment_ms"] + slow.get("pass_settle_ms", 0)) / 1000
+        settle = (fast["segment_ms"] + fast["settle_ms"]) / 1000
+        self.assertGreaterEqual(sum(1 for s in sleeps if abs(s - passing) < 1e-9), 2)
+        self.assertEqual(sum(1 for s in sleeps if abs(s - settle) < 1e-9), 1)
+        self.assertGreater(len(arm.commands), 2)
+        self.assertEqual(out["trajectory"]["speeds"], [10.0, 40.0])
+        self.assertEqual(out["trajectory"]["stops"], [1])
+        with self.assertRaises(ValueError):
+            self.run_traj(c, [[90, 115, 5, 5, None, None]], speeds=[10, 20])
+        with self.assertRaises(ValueError):
+            self.run_traj(c, [[90, 115, 5, 5, None, None]], speeds=[99])
+        p = c.plan_trajectory([[90, 115, 5, 5, None, None], [90, 125, 5, 5, None, None]], speeds=[10, 40])
+        self.assertGreater(p["seconds"], 0)
+
 
 PLAN_STEPS = [("pick", "to hover", "move", None), ("pick", "open", "gripper", "open"), ("pick", "descend", "move", None),
               ("pick", "grip", "gripper", "grip"), ("pick", "lift", "move", None), ("place", "carry 1/2", "move", None),
@@ -115,23 +139,94 @@ class RunsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             MV.runs(s, range(3), "fast")
 
+    def test_oneshot_groups_every_move_between_the_gripper_steps(self):
+        s = steps()
+        self.assertEqual(MV.runs(s, range(len(s)), "oneshot"),
+                         [[0], [1], [2], [3], [4, 5, 6, 7], [8], [9, 10]])
+        order = MV.oneshot_order(s, list(range(len(s))))
+        self.assertEqual(order[:4], [1, 0, 2, 3])                 # the pick's open goes before the approach
+        self.assertEqual(MV.runs(s, order, "oneshot"),
+                         [[1], [0, 2], [3], [4, 5, 6, 7], [8], [9, 10]])
+        # speeds per waypoint: air (prefix) 40, slow 15 (both the descent and the bin entry), the rest precise 40
+        self.assertEqual(MV.waypoint_speeds(s, [4, 5, 6, 7], air=40, precise=40, slow=15,
+                                            prefixes=["lift", "carry"], slow_enabled=True), [40, 40, 40, 40])
+        s2 = [dict(x, name=n) for x, n in zip(s, ["lift", "open", "descend approach", "descend slow", "grip",
+                                                  "carry 1/2", "carry 2/2", "lower", "lower slow", "release", "transit"])]
+        self.assertEqual(MV.waypoint_speeds(s2, [2, 3], air=40, precise=40, slow=15, prefixes=["lift", "carry"],
+                                            slow_enabled=True), [40, 15])
+
+
+class StickyArm(EX.DryRun):
+    """J6 ignores a grip from the open value until it has been jogged (2026-09-25 session / 2026-12-18 stack)."""
+    name = "sticky"
+
+    def __init__(self):
+        super().__init__([100, 60, 50, 20, 200, 122])
+        self.woken = False
+        self.calls = []
+
+    def gripper(self, action, j6, preclose_j6=None, speed_deg_s=None):
+        self.calls.append((action, j6))
+        if action == "grip":
+            if self.woken:
+                self.pose[5] = float(j6) - 5.0        # the pads stop on the block: holding
+                self._grip = "holding"
+            else:
+                self._grip = "not_closed"             # J6 stayed at the open value
+            return "grip"
+        if action == "wake":
+            self.pose[5] = float(j6)
+            self.woken = True
+            return "wake"
+        return super().gripper(action, j6, preclose_j6, speed_deg_s=speed_deg_s)
+
+
+class GripWakeTest(unittest.TestCase):
+    def test_a_grip_that_does_not_close_is_woken_by_small_j6_jogs(self):
+        with tempfile.TemporaryDirectory() as d:
+            sess = FlowSession(Path(d))
+            plan = dict(ok=True, steps=steps(), plans=[], task=dict(start=[100, 60, 50, 20, 200], start_j6=122))
+            sess.save("plan.json", plan)
+            arm = StickyArm()
+            r = EX.execute(sess, backend=arm, motion="steps", correct=False)
+            self.assertTrue(r["ok"], r["stopped"])
+            grip = next(row for row in r["rows"] if row["name"] == "grip")
+            resend = grip["grip_resend"]
+            self.assertEqual(resend["j6_after_resend"], 30.0)      # both grip attempts left J6 open
+            self.assertTrue(resend["wake_jogs"])                   # +5 deg jogs, each one moved
+            self.assertEqual(resend["j6_after_wake_grip"], 128.0)  # then the grip closed on the block
+            self.assertEqual(grip["grip_result"], "holding")
+
 
 class ExecuteContinuousTest(unittest.TestCase):
+    def test_a_stack_plan_settles_tighter(self):
+        """2026-12-18 实机叠塔: the general settle (2.5 deg) let a 2 deg J2 shortfall (8 mm) stand and the block
+        was set down into the base instead of on its top. A stack plan settles to 1.0 deg with 3 tries."""
+        st = dict(threshold_deg=2.5, extra_deg=3.0, tries=2)
+        tight = EX.settle_for(dict(task=dict(to={"stack_on": "b3"})), st)
+        self.assertEqual((tight["threshold_deg"], tight["tries"], tight["extra_deg"]), (1.0, 3, 3.0))
+        self.assertEqual(EX.settle_for(dict(task=dict(to={"bin": "bin2"})), st), st)
+        self.assertEqual(EX.settle_for(dict(task={}), st), st)
+        self.assertIsNone(EX.settle_for(dict(task=dict(to={"stack_on": "b3"})), None))
+
     def test_a_dry_run_in_continuous_mode_logs_every_step(self):
         with tempfile.TemporaryDirectory() as d:
             sess = FlowSession(Path(d))
             plan = dict(ok=True, steps=steps(), plans=[], task=dict(start=[100, 60, 50, 20, 200], start_j6=122))
             sess.save("plan.json", plan)
-            for motion in ("steps", "continuous"):
+            for motion in ("steps", "continuous", "oneshot"):
                 r = EX.execute(sess, backend=EX.DryRun([100, 60, 50, 20, 200, 122]), motion=motion, correct=False)
                 self.assertTrue(r["ok"], r["stopped"])
-                self.assertEqual([row["i"] for row in r["rows"]], list(range(11)))
+                self.assertEqual(r["motion"], motion)
+                expected = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10] if motion == "oneshot" else list(range(11))
+                self.assertEqual([row["i"] for row in r["rows"]], expected)
                 self.assertEqual(r["rows"][-1]["readback"][:5], [90, 105, 5, 5, 92])
-            self.assertEqual(r["motion"], "continuous")
+                if motion == "oneshot":
+                    self.assertTrue(all(row.get("speed_deg_s") == 20.0 for row in r["rows"]))
             grip = next(row for row in r["rows"] if row["name"] == "grip")
             self.assertEqual(grip["grip_result"], "holding")
             start = json.loads((Path(d) / "execution.jsonl").read_text().splitlines()[-len(r["rows"]) - 2])
-            self.assertEqual(start["runs"], [[0, 2], [4, 10]])
+            self.assertEqual(start["runs"], [[0, 2], [4, 7], [9, 10]])       # oneshot: the open went first
 
 
 if __name__ == "__main__":

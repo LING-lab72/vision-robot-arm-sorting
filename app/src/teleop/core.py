@@ -378,26 +378,56 @@ class Controller:
             out.append(list(prev))
         return out
 
-    def _chain(self, base, poses, stops):
+    def _chain(self, base, poses, stops, motions=None):
         """Segments through every waypoint (none larger than max_step_deg), with the index of the waypoint each
-        segment ends and whether the arm stops there."""
-        step = self.cfg['motion']['max_step_deg']
-        goals, ends, prev = [], {}, list(base)
+        segment ends and whether the arm stops there. `motions` (optional): one motion dict per waypoint, so a
+        trajectory can change speed between waypoints (2026-12-18, "one-shot" run); None keeps the console's
+        current speed for that leg."""
+        goals, ends, seg_motions, prev = [], {}, [], list(base)
         for i, pose in enumerate(poses):
-            segs = safe_arm.plan_segments(prev, pose, step)
+            m = motions[i] if motions else self.cfg['motion']
+            segs = safe_arm.plan_segments(prev, pose, m['max_step_deg'])
             goals += segs
+            seg_motions += [m] * len(segs)
             if segs:
                 ends[len(goals) - 1] = i
             prev = pose
         stop_at = {g for g, i in ends.items() if i in stops}
         if goals:
             stop_at.add(len(goals) - 1)
-        return goals, ends, stop_at
+        return goals, ends, stop_at, seg_motions
 
-    def plan_trajectory(self, waypoints, stops=None):
+    def _speeds(self, speeds, n):
+        """Validate one speed per waypoint (None = the console's current speed)."""
+        if speeds is None:
+            return None
+        if not isinstance(speeds, (list, tuple)) or len(speeds) != n:
+            raise ValueError(f'speeds 须与路点等长（{n} 个）')
+        lo, hi, _ = self.speed_limits
+        out = []
+        for s in speeds:
+            if s is None:
+                out.append(None)
+            elif (isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s)
+                  or not lo <= s <= hi):
+                raise ValueError(f'每个速度须为 null 或 {lo}–{hi} 的数字')
+            else:
+                out.append(float(s))
+        return out
+
+    def _motions(self, speeds):
+        """One motion config per waypoint from `speeds` (None = the console's current speed), or None."""
+        if not speeds:
+            return None
+        from motion_policy import motion_for
+        return [self.cfg['motion'] if s is None else motion_for(s, self.base_cfg['motion']) for s in speeds]
+
+    def plan_trajectory(self, waypoints, stops=None, speeds=None):
         """Check a series of poses as one path from the current readback (limits and keep-out on every segment);
-        nothing is sent. Returns the preview: segments, which waypoints stop, the estimated time."""
+        nothing is sent. `speeds` (optional): one deg/s per waypoint for the leg that ends at it. Returns the
+        preview: segments, which waypoints stop, the estimated time."""
         waypoints, stops = self._waypoints(waypoints, stops)
+        speeds = self._speeds(speeds, len(waypoints))
         with self.gate:
             if self.busy or time.time()-self.observed_at > 2:
                 raise ValueError('需要静止且新鲜的回读')
@@ -405,7 +435,7 @@ class Controller:
         # worked out without the gate: holding it kept heartbeats out until the lease lapsed (2026-12-10)
         base = self._start_base(start)[0]
         poses = self._resolve([int(round(v)) for v in base], waypoints)
-        goals, ends, stop_at = self._chain(start, poses, stops)
+        goals, ends, stop_at, seg_motions = self._chain(start, poses, stops, self._motions(speeds))
         previous, margins = list(start), []
         for n, goal in enumerate(goals):
             try:
@@ -414,9 +444,8 @@ class Controller:
             except safe_arm.MotionError as exc:
                 raise ValueError(f'路径第 {n+1}/{len(goals)} 段（到路点 {self._waypoint_of(ends, n)+1}）不可行：{exc}') from exc
             previous = goal
-        m = self.cfg['motion']
-        passing = len(goals) - len(stop_at)
-        seconds = (len(goals)*m['segment_ms'] + len(stop_at)*m['settle_ms'] + passing*m.get('pass_settle_ms', 0))/1000
+        seconds = sum(m['segment_ms'] + (m['settle_ms'] if n in stop_at else m.get('pass_settle_ms', 0))
+                      for n, m in enumerate(seg_motions)) / 1000
         return dict(start=start, poses=poses, stops=sorted(stops), segments=len(goals), stop_segments=len(stop_at),
                     seconds=round(seconds, 1), margin_cm=round(min(margins)*100, 2) if margins else None,
                     revision=revision)
@@ -425,27 +454,30 @@ class Controller:
     def _waypoint_of(ends, n):
         return min((i for g, i in ends.items() if g >= n), default=0)
 
-    def trajectory(self, owner, waypoints, stops=None):
+    def trajectory(self, owner, waypoints, stops=None, speeds=None):
         """Go through a series of poses in one move: the whole chain is checked before the first segment, then
         sent segment after segment without the settle wait in between, except at the waypoints in `stops` (and the
         last), where the arm settles and the readback is held to the normal tolerance. In between, a segment's
         readback is held to motion.pass_tolerance_deg: a joint that falls that far behind its command is
         resistance, and the arm holds at its readback as on any other move. The path is the same joint-space
         line through the waypoints as one goto per waypoint would take; only the stops between them are gone.
-        Returns the status with `trajectory`: the readback at the end of every waypoint."""
+        `speeds` (optional, 2026-12-18): one deg/s per waypoint for the leg that ends at it — a slow descent
+        can sit inside one trajectory with fast transit legs. Returns the status with `trajectory`: the
+        readback at the end of every waypoint."""
         waypoints, stops = self._waypoints(waypoints, stops)
+        speeds = self._speeds(speeds, len(waypoints))
         flow = dict(stops=set(), ends={}, reached={})
 
         def segments(base):
             poses = self._resolve(base, waypoints)
-            goals, ends, stop_at = self._chain(base, poses, stops)
-            flow.update(stops=stop_at, ends=ends, poses=poses)
+            goals, ends, stop_at, seg_motions = self._chain(base, poses, stops, self._motions(speeds))
+            flow.update(stops=stop_at, ends=ends, poses=poses, motions=seg_motions)
             return goals
-        self.log('trajectory', waypoints=waypoints, stops=sorted(stops))
+        self.log('trajectory', waypoints=waypoints, stops=sorted(stops), speeds=speeds)
         status = self._move(owner, plan=segments, kind='trajectory', flow=flow)
         reached = [flow['reached'].get(i) for i in range(len(waypoints))]
         return dict(status, trajectory=dict(poses=flow.get('poses'), stops=sorted(stops), reached=reached,
-                                            segments=len(flow['ends']) and max(flow['ends']) + 1))
+                                            segments=len(flow['ends']) and max(flow['ends']) + 1, speeds=speeds))
 
     # previews kept for the old console page and console_step.Session; they are goto underneath
     def plan_home(self):
@@ -810,7 +842,8 @@ class Controller:
                 for n, goal in enumerate(goals):
                     safe_arm.validate_target(current, goal, self.cfg)
                     margin = safe_arm.check_keep_out(current, goal, self.cfg, recover=True)
-                    motion = self.cfg['motion']          # a speed change applies from the next segment
+                    seg_motions = flow.get('motions') if flow is not None else None
+                    motion = (seg_motions[n] if seg_motions and n < len(seg_motions) else self.cfg['motion'])
                     passing = flow is not None and n not in flow['stops']
                     if timing:
                         largest = max(abs(a-b) for a, b in zip(goal[:5], current[:5]))
@@ -844,6 +877,14 @@ class Controller:
                         trace['segments'].append(dict(index=n, speed_deg_s=motion.get('speed_deg_s', self.speed),
                             send_s=sent_s, wait_s=wait_s, readback_s=0., segment_ms=seg_ms, settle_ms=0,
                             readback_checked=False, preclose=True))
+                        current = list(goal)  # commanded state only; not logged or published as an observed pose
+                        continue
+                    if passing and not motion.get('pass_readback', True):
+                        # a passed-through segment is not read back (PR #16, 114a0d3): the next one is sent as this
+                        # one ends, so the path keeps moving instead of waiting a readback at every segment
+                        trace['segments'].append(dict(index=n, speed_deg_s=motion.get('speed_deg_s', self.speed),
+                            send_s=sent_s, wait_s=wait_s, readback_s=0., segment_ms=seg_ms,
+                            settle_ms=settle_ms, readback_checked=False, passing=True))
                         current = list(goal)  # commanded state only; not logged or published as an observed pose
                         continue
                     read_at = time.perf_counter()

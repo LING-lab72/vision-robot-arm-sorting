@@ -173,16 +173,47 @@ def wait_gesture(ctx: Context, label: str = "ok", timeout_s: float = 60, **_) ->
     return Outcome("timeout", f"{timeout_s} s 内没看到手势 {label}")
 
 
+def wait_voice(ctx: Context, words: str = "开始", timeout_s: float = 60, **_) -> Outcome:
+    """Wait for the recogniser to report one sentence containing one of `words` (separated by `/`). Looks at
+    /api/interact `recent` for a voice entry newer than the start; accepted and rejected both mean the
+    sentence was heard (the intents rules in the gateway decide what it runs)."""
+    options = [w.strip() for w in str(words).split("/") if w.strip()]
+    if not options:
+        raise ValueError("words 不能为空")
+    if not ctx.really and ctx.backend is None:
+        return Outcome("matched", f"空跑：当作听到了 {options[0]}")
+    began = time.time()
+    seen_ids: set = set()
+    try:
+        first = _interact(ctx)
+        seen_ids = {r.get("id") for r in first.get("recent", [])}
+    except Exception as exc:
+        return Outcome("failed", f"读不到语音接口：{exc}")
+    while time.time() - began < float(timeout_s):
+        try:
+            state = _interact(ctx)
+        except Exception as exc:
+            return Outcome("failed", f"读不到语音接口：{exc}")
+        for r in state.get("recent", []):
+            if r.get("id") in seen_ids:
+                continue
+            seen_ids.add(r.get("id"))
+            if r.get("source") == "voice" and any(w in str(r.get("input", "")) for w in options):
+                return Outcome("matched", f"听到「{r.get('input')}」（{r.get('status')}：{r.get('reason', '')}）")
+        time.sleep(POLL_S)
+    return Outcome("timeout", f"{timeout_s} s 内没听到 {'/'.join(options)}")
+
+
 def notify(ctx: Context, text: str = "", level: str = "info", **_) -> Outcome:
     return Outcome("done", str(text))
 
 
 def _unavailable(name: str):
     def fn(ctx: Context, **_) -> Outcome:
-        raise Unavailable(f"{CAPABILITIES[name]['label']}不可用：{CAPABILITIES[name]['needs']}")
+        raise Unavailable(f"{CAPABILITIES[name]['label']}不可用：{CAPABILITIES[name].get('needs') or ''}")
     fn.__name__ = name
     return fn
 
 
 STEPS = dict(pose=pose, joints=joints, gripper=gripper, speed=speed, wait=wait, wait_gesture=wait_gesture,
-             notify=notify, led=led, buzzer=buzzer, say=_unavailable("say"), wait_voice=_unavailable("wait_voice"))
+             wait_voice=wait_voice, notify=notify, led=led, buzzer=buzzer, say=_unavailable("say"))

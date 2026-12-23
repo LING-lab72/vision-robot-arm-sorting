@@ -1,0 +1,13 @@
+# 单独一次扫描（语音「扫描」→ run_preset:scan，2026-12-18）：扫描定位 + 建图，不抓取。
+name: scan
+title: 扫描一次（找物块、配准、建碰撞地图）
+description: 只扫描，不抓；语音「扫描」或预设 scan。扫描完流程结束，臂在观察位。
+speed: 40
+
+steps:
+  - step: scan
+    with: {bins: bins_acrylic_v2_pair, refine: true, refine_max: 2, min_views: 3, min_score: 0.3, speed: 40}
+    on_result:
+      empty: [{stop: 桌上没有找到物块}]
+  - step: notify
+    with: {text: 扫描完成, level: info}

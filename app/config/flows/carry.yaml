@@ -5,6 +5,7 @@
 name: carry
 title: 搬运（预设动作）
 description: 扫描 → 每块搬到桌面上旁边的空位 → 回观察位；不进桶
+motion: oneshot     # 2026-12-18：夹爪之间一条连续轨迹（速度按路点给），不再每步停下
 speed: 20
 stop_after_alarms: 2
 steps:

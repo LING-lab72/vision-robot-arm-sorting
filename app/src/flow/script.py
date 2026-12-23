@@ -58,8 +58,8 @@ class _Checker:
         if sp is not None and (not _num(sp) or not 3 <= sp <= 40):
             self.err("speed", "speed 应为 3–40 的数字（°/s）")
         mo = s.get("motion")
-        if mo is not None and mo not in ("steps", "continuous"):
-            self.err("motion", "motion 应为 steps 或 continuous")
+        if mo is not None and mo not in ("steps", "continuous", "oneshot"):
+            self.err("motion", "motion 应为 steps、continuous 或 oneshot")
         n = s.get("stop_after_alarms")
         if n is not None and (not isinstance(n, int) or isinstance(n, bool) or n < 1):
             self.err("stop_after_alarms", "stop_after_alarms 应为 ≥1 的整数")
@@ -223,9 +223,9 @@ def check(script) -> dict:
     unavailable = [u for u in uses if CAPABILITIES[u]["status"] == "unavailable"]
     partial = [u for u in uses if CAPABILITIES[u]["status"] == "partial"]
     for u in unavailable:
-        c.warn("", f"用到了还不可用的能力 {u}（{CAPABILITIES[u]['label']}）：{CAPABILITIES[u]['needs']}；运行时会在动臂前拒绝")
+        c.warn("", f"用到了还不可用的能力 {u}（{CAPABILITIES[u]['label']}）：{CAPABILITIES[u].get('needs') or ''}；运行时会在动臂前拒绝")
     for u in partial:
-        c.warn("", f"{u}（{CAPABILITIES[u]['label']}）：{CAPABILITIES[u]['needs']}")
+        c.warn("", f"{u}（{CAPABILITIES[u]['label']}）：{CAPABILITIES[u].get('needs') or ''}")
     return dict(ok=not c.errors, errors=c.errors, warnings=c.warnings, uses=uses,
                 moves=any(CAPABILITIES[u]["moves"] for u in uses), unavailable=unavailable, partial=partial,
                 runnable=not c.errors and not unavailable)

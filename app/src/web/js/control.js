@@ -3,6 +3,7 @@
 
 import { MODES, MODE_NAMES, JOINT_LIMITS, NAMED_POSES, categoryName } from "./contract.js";
 import { sendCmd, sendVoice, sendGesture, fetchInteract, armInteract, fetchBlocks } from "./api.js";
+import { createVoiceRecorder } from "./voice.js";
 import { toast } from "./format.js";
 import { createCamera } from "./media.js";
 
@@ -93,11 +94,11 @@ export function createControlView(root) {
         <p class="hint" id="presetHint">暂不可用：动作本身由执行侧提供，尚未接入；接入后这里会放开。</p>
       </div>
     </section>
-    <section class="panel needs-debug">
-      <h2>语音与手势（扩展） <small>网关的 /api/interact：武装、连续帧、阈值、冷却与三态结果都由网关的规则判定</small></h2>
+    <section class="panel">
+      <h2>语音与手势 <small>网关的 /api/interact：武装、连续帧、阈值、冷却与三态结果都由网关的规则判定</small></h2>
       <div class="row">
         <label class="dim"><input id="listenOn" type="checkbox"> 识别端监听（板上腕部相机逐帧手势；要 hrnet.om 与 ais_bench）</label>
-        <label class="dim"><input id="listenVoice" type="checkbox"> 同时录音识别（板上音频输入未确认）</label>
+        <label class="dim"><input id="listenVoice" type="checkbox"> 同时录音识别</label>
         <span class="dim" id="listenState">—</span>
       </div>
       <div class="row">
@@ -107,6 +108,10 @@ export function createControlView(root) {
       <div class="row">
         <input id="voiceText" type="text" placeholder="输入指令文本，如：启动 / 停止 / 跳个舞 / 合爪" style="flex:1;min-width:0">
         <button id="voiceSend">识别并下发</button>
+      </div>
+      <div class="row">
+        <button id="voiceMic">🎤 说话</button>
+        <span class="dim" id="voiceMicState">按一下开始，说完再按一下；最多 10 秒（浏览器麦克风 → 板上 WeNet 转写）</span>
       </div>
       <p class="hint" id="voiceHint"></p>
       <div class="row" id="gestureRow">
@@ -238,7 +243,7 @@ export function createControlView(root) {
 
   const refreshInteract = async () => {
     try { paintState(await fetchInteract()); }
-    catch { interactState.textContent = "语音/手势不可用（未接控制台）"; }
+    catch { interactState.textContent = "—"; }
   };
 
   armedBox.addEventListener("change", async () => {
@@ -250,11 +255,26 @@ export function createControlView(root) {
     const text = voiceText.value.trim();
     if (!text) { toast("先输入要识别的文本", "bad"); return; }
     try {
+      if (!armedBox.checked) { try { paintState(await armInteract(true)); } catch { /* the gateway arms the WAV path itself */ } }
       const r = await sendVoice(text);
       voiceHint.textContent = `“${r.input ?? text}” → ${describe(r)}`;
       refreshInteract();
     } catch (e) { toast(e.message, "bad"); }
   });
+
+  // 2026-12-23: 网页语音识别 —— 点一下说话，自动武装；录音/WAV/转写在 js/voice.js
+  const voiceMic = $("voiceMic");
+  const voiceMicState = $("voiceMicState");
+  const voiceRec = createVoiceRecorder({
+    onState: (btn, state) => { voiceMic.textContent = btn; voiceMicState.textContent = state; },
+    onArmed: (st) => paintState(st),
+    onResult: (payload) => {
+      voiceHint.textContent = `🎤 “${payload.text ?? ""}” → ${describe(payload)}`;
+      refreshInteract();
+    },
+    onError: (msg) => toast(msg, "bad"),
+  });
+  voiceMic.addEventListener("click", () => voiceRec.toggle());
 
   $("gestureRow").addEventListener("click", async (ev) => {
     const btn = ev.target.closest("button[data-gesture]");

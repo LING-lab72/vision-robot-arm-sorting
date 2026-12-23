@@ -5,6 +5,7 @@ import { MODES, MODE_NAMES, GRIPPER, alarmName } from "./contract.js";
 import { sendCmd, fetchFlow, fetchScripts, fetchScript } from "./api.js";
 import { toast, fmtRel } from "./format.js";
 import { createCamera, createScene } from "./media.js";
+import { createVoiceRecorder } from "./voice.js";
 import { renderNotices, bindAcks } from "./notices.js";
 import { renderTree } from "./scripttree.js";
 
@@ -63,6 +64,11 @@ export function createHomeView(root, { catalog }) {
           </div>
           <p class="hint" id="hStartHint">「开始」跑已在实机验证的旧流水线（扫描 → 定位 → 抓放）。</p>
           <div class="row">
+            <button id="hVoice">🎤 语音识别</button>
+            <span class="dim" id="hVoiceState">点一下说话，说完再点一下</span>
+          </div>
+          <p class="hint" id="hVoiceResult"></p>
+          <div class="row">
             <select id="hScript" style="flex:1;min-width:0"></select>
             <button id="hRun">运行脚本</button>
           </div>
@@ -120,6 +126,18 @@ export function createHomeView(root, { catalog }) {
     cmd({ cmd: "start" }, "已启动一整轮分拣");
   });
   $("hStop").addEventListener("click", () => cmd({ cmd: "stop" }, "已停止"));
+
+  // 2026-12-23: 语音识别 —— 进来点一下就能说（自动武装，说话 → 板上 WeNet → 同一条指令判定并执行）
+  const homeVoice = createVoiceRecorder({
+    onState: (btn, state) => { $("hVoice").textContent = btn; $("hVoiceState").textContent = state; },
+    onResult: (r) => {
+      const label = r.command ? r.command + (r.preset ? ":" + r.preset : "") : "无指令";
+      const head = { accepted: "已执行", ignored: "忽略", rejected: "拒绝" }[r.status] ?? r.status ?? "—";
+      $("hVoiceResult").textContent = `🎤 “${r.text ?? r.input ?? ""}” → ${head} · ${label}${r.reason ? " · " + r.reason : ""}`;
+    },
+    onError: (m) => toast(m, "bad"),
+  });
+  $("hVoice").addEventListener("click", () => homeVoice.toggle());
   $("hRun").addEventListener("click", async () => {
     const name = $("hScript").value;
     if (!name) return toast("先选一份脚本", "bad");

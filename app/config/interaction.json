@@ -1,11 +1,15 @@
 {
-  "_note": "语音/手势 -> 指令 的映射（docs/current/25-语音手势接口.md）。2026-11-18（文档 32 §3.2）：ok 启动完整流程、palm 停止；fist/like 仍是 2026-11-13 需求方确认的合爪/松爪。语音/手势不做点动。带冒号的 key 是 command:preset，由 src/interact/intents.py 拆开交给执行侧。改这里不需要改代码。",
+  "_note": "语音/手势 -> 指令 的映射（docs/current/25-语音手势接口.md）。2026-11-18（文档 32 §3.2）：ok 启动完整流程、palm 停止；fist/like 仍是 2026-11-13 需求方确认的合爪/松爪。语音/手势不做点动。带冒号的 key 是 command:preset，由 src/interact/intents.py 拆开交给执行侧。2026-12-18：加了回位（home）、扫描/叠罗汉/搬运（run_preset 的 scan/stack/carry 脚本）、开始分拣。改这里不需要改代码。",
   "voice": {
     "cooldown_s": 2.0,
     "words": {
       "stop": ["停止", "停下", "别动"],
-      "start": ["启动", "开始"],
-      "run_preset:dance": ["跳舞"],
+      "start": ["启动", "开始", "开始分拣"],
+      "home": ["回位", "回家", "复位"],
+      "run_preset:scan": ["扫描", "扫一下"],
+      "run_preset:stack": ["叠罗汉", "叠塔"],
+      "run_preset:carry": ["搬运"],
+      "run_preset:dance": ["跳舞", "跳个舞"],
       "gripper:grip": ["合爪", "抓取", "夹住"],
       "gripper:open": ["松爪", "张开", "放开"]
     }
