@@ -659,42 +659,49 @@ class State:
         return self._spawn_flow(["--script", got["path"]], source, f"script:{name}", script=name, log=log)
 
     # ---- 语音 / 手势 ---------------------------------------------------------------------------------
-    def stop_all(self, source: str) -> None:
-        """停止：先阻断后续步骤，再请求硬件停止。收到应答不代表机械臂已静止。
+    def stop_all(self, source: str) -> str | None:
+        """停止：写 stopped、放开操作权、停流程、停硬件服务、停控制台。页面、语音、手势都走这里。
 
-        硬件停止未确认时抛 ValueError（HTTP 层回 502）：文档 35 的“各页 · 停止”要求
-        实机联调时确认 POST /api/v1/motion/stop 成功；不能把连不上板卡说成已停止。
-        """
+        只杀流程进程不够：动作在硬件服务里执行，进程没了也要等操作权过期（约 2 s）才停，所以直接发 motion/stop。
+        流程退出后再发一次：第一次停止和进程退出之间，它可能又取得操作权、发出下一个动作。
+        返回硬件服务没停成的原因（没接或停成了是 None）。"""
         self.append(dict(t=time.time(), event="stopped", reason=f"{source} 下发停止"))
         self.arm_off()
-        errors: list[str] = []
-        try:
-            self.stop_flow()
-        except OSError as exc:
-            errors.append(f"流程停止失败 {exc}")
-        adapter = self.console if isinstance(self.console, HardwareConsole) else None
-        if adapter is not None:
-            try:
-                adapter.stop()
-            except ValueError as exc:
-                errors.append(f"硬件停止未确认 {exc}")
-        elif self.console is not None:
+        ended = self.stop_flow()
+        error = self.stop_hardware()
+        if self.console is not None:
             try:
                 self.console.stop()
             except ValueError:
-                pass        # 旧控制台停止失败不阻断硬件停止路径（文档 35 要求的是确认硬件停止）
-        if self.device is not None and adapter is None:
+                pass
+        if ended:
             try:
-                self.device.json("motion/stop", {}, timeout=3)
-            except (RemoteError, ValueError, OSError) as exc:
-                errors.append(f"硬件停止未确认 {exc}")
-        if errors:
-            raise ValueError("，".join(errors))
+                self.flow.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.flow.kill()
+                self.flow.wait()
+            error = self.stop_hardware()
+        return error
+
+    def stop_hardware(self) -> str | None:
+        """硬件服务的 motion/stop：不需要操作权，已发出的那一段走完就停。返回失败原因。"""
+        if not self.hardware:
+            return None
+        req = urllib.request.Request(self.hardware.rstrip("/") + "/api/v1/motion/stop", data=b"{}",
+                                     headers={"X-Arm-Client": "1", "Content-Type": "application/json"})
+        try:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=2) as r:
+                r.read()
+        except (OSError, ValueError) as exc:             # URLError / HTTPError 都是 OSError
+            return f"硬件服务没有确认停止：{exc}"
+        return None
 
     def run_command(self, command: str, preset: str | None, source: str = "voice") -> str:
         """intents 受理的一条语音/手势指令：在这里执行；做不了就抛 ValueError / NotImplementedError，原因回给识别端。"""
         if command == "stop":
-            self.stop_all(source)
+            error = self.stop_all(source)
+            if error:
+                raise ValueError(error)
             return "已停止"
         if command == "start":
             r = self.start_task(source=source, log=False)
@@ -725,10 +732,24 @@ class State:
                 raise ValueError(r.get("error") or "启动失败")
             return f"已开始预设动作 {preset}"
         if command == "gripper":
-            if self.console is None:
-                raise ValueError("未接控制台")
             if self.flow and self.flow.poll() is None:
                 raise ValueError("流程正在运行，夹爪交给流程")
+            if self.console is None:
+                # flow 方式没有旧控制台：语音/手势的夹爪指令直接走硬件服务，租约规则与流程一致（评审 2026-12-17）
+                if not self.hardware:
+                    raise ValueError("未接控制台，也没有硬件服务（--hardware）")
+                if not self.motion_lock.acquire(blocking=False):
+                    raise ValueError("上一条运动指令还在执行")
+                try:
+                    from hardware.client import Client, RemoteError
+                    try:
+                        with Client(self.hardware).control("web-gripper") as arm:
+                            arm.gripper(preset)
+                    except RemoteError as exc:
+                        raise ValueError(f"夹爪 {preset} 失败：{exc.message}") from exc
+                finally:
+                    self.motion_lock.release()
+                return f"夹爪 {preset}"
             if not self.motion_lock.acquire(blocking=False):
                 raise ValueError("上一条运动指令还在执行")
             try:
@@ -1389,12 +1410,12 @@ class Handler(BaseHTTPRequestHandler):
 
         console = self.state.console
 
-        if cmd == "stop":                              # 写 stopped、放开操作权、停流程、停控制台
-            try:
-                self.state.stop_all(source)
-            except ValueError as exc:                 # 硬件停止未确认：502，不冒充已停止
-                return self._fail(str(exc), status=502)
-            return self._send(dict(ok=True, stopped=True, via_console=console is not None))
+        if cmd == "stop":                              # 写 stopped、放开操作权、停流程、停硬件服务、停控制台
+            error = self.state.stop_all(source)
+            if error:
+                return self._fail(error, status=502)
+            return self._send(dict(ok=True, stopped=True, via_console=console is not None,
+                                   via_hardware=self.state.hardware is not None))
 
         if cmd == "listen":                            # 识别端开关：{on: true/false, voice: false}
             if body.get("on") is False:
@@ -1580,7 +1601,7 @@ def main(argv=None) -> int:
     parser.add_argument("--scene-image", help="最近一次扫描的重建图")
     parser.add_argument("--console", help="旧控制台地址：仿真 http://127.0.0.1:8770，或实机控制台；页面显示和操作权用")
     parser.add_argument("--hardware", default=os.environ.get("ARM_HARDWARE"),
-                        help="硬件服务地址（/api/v1，文档 54）：实机 http://<板卡>:8080，仿真 http://127.0.0.1:8770；"
+                        help="硬件服务地址（/api/v1，文档 54）：实机 http://127.0.0.1:8766（板上），仿真 http://127.0.0.1:8770；"
                              "「开始」、脚本、单步都经它执行，也可以用 ARM_HARDWARE 给")
     parser.add_argument("--timers", help="启用 W4 定时启动并把任务存在这个文件里；不传则整个功能关闭（默认关闭）")
     parser.add_argument("--archive", default="data/archive",
