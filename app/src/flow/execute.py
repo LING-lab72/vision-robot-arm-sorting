@@ -532,7 +532,13 @@ def _correct_held(backend, p: dict, cmd, rb, grip_rb=None) -> tuple[list, dict]:
         if r["goal"] is None:
             record["reason"] = r["reason"]
             break
-        rec = backend.move(r["goal"], settle=dict(tight))
+        try:
+            rec = backend.move(r["goal"], settle=dict(tight))
+        except Exception as exc:            # 2026-12-24: the servos refused the nudge (stall at J3): the block is
+            # already at the set-down (a little high) in the bin -- keep this pose and let the release go on
+            record["reason"] = f"nudge failed: {exc}"
+            record["nudge_failed"] = True
+            break
         rb = backend.readback()
         record["nudges"].append(dict(goal=[round(v, 2) for v in r["goal"]], moved_deg=r["moved_deg"],
                                      settle=list(rec.get("settle") or []), readback=rb))

@@ -85,12 +85,33 @@ class UsbCamera(Camera):
         self.thread = threading.Thread(target=self.run, daemon=True, name="camera")
         self.thread.start()
 
-    def _open(self):
-        cap = cv2.VideoCapture(self.device, cv2.CAP_V4L2)
+    def _open(self, device: int | None = None):
+        cap = cv2.VideoCapture(self.device if device is None else device, cv2.CAP_V4L2)
         for prop, value in ((cv2.CAP_PROP_FRAME_WIDTH, self.size[0]), (cv2.CAP_PROP_FRAME_HEIGHT, self.size[1]),
                             (cv2.CAP_PROP_FPS, self.fps), (cv2.CAP_PROP_BUFFERSIZE, 1)):
             cap.set(prop, value)
         return cap
+
+    def _reopen(self):
+        """2026-12-24: the USB camera re-enumerates (video0 <-> video1 ...); a failed read reopens the configured
+        index first, then every /dev/video* and keeps the first that delivers a frame."""
+        import glob
+        seen = [self.device]
+        for p in sorted(glob.glob("/dev/video[0-9]*")):
+            try:
+                n = int(p[len("/dev/video"):])
+            except ValueError:
+                continue
+            if n not in seen:
+                seen.append(n)
+        for idx in seen:
+            cap = self._open(idx)
+            ok, image = cap.read()
+            if ok and image is not None:
+                self.device = idx
+                return cap, image
+            cap.release()
+        return None, None
 
     @staticmethod
     def _stamp(cap) -> float:
@@ -99,8 +120,19 @@ class UsbCamera(Camera):
         return time.time() - (age if 0 <= age < 1 else 0)
 
     def run(self) -> None:
-        cap = self._open()
+        cap, first = self._reopen()
+        if cap is not None:
+            self.publish(first, self._stamp(cap))
         while not self.closed.is_set():
+            if cap is None:
+                cap, first = self._reopen()
+                if cap is not None:
+                    self.publish(first, self._stamp(cap))
+                    continue
+                with self.cond:
+                    self.error = f"没有可用的摄像头（/dev/video{self.device} 读不到画面；被别的程序占用，或线松了）"
+                self.closed.wait(1.0)
+                continue
             ok, image = cap.read()
             if ok and image is not None:
                 self.publish(image, self._stamp(cap))
@@ -109,8 +141,12 @@ class UsbCamera(Camera):
                 self.error = f"/dev/video{self.device} 读不到画面（被别的程序占用，或线松了）"
             cap.release()
             self.closed.wait(1.0)
-            cap = self._open()
-        cap.release()
+            cap, _ = self._reopen()
+            if cap is not None:
+                with self.cond:
+                    self.error = ""
+        if cap is not None:
+            cap.release()
 
     def close(self) -> None:
         super().close()
