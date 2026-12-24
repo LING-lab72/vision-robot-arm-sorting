@@ -89,7 +89,8 @@ class DryRun:
             self.pose[5] = j6
         return f"preclose {preclose_j6}, grip" if preclose_j6 is not None else str(action or f"jog J6 to {round(j6)}")
 
-    def trajectory(self, waypoints, stops=(), speed_deg_s=None, settle: dict | None = None) -> dict:
+    def trajectory(self, waypoints, stops=(), speed_deg_s=None, settle: dict | None = None,
+                   readback_at_stops: bool = False) -> dict:
         out = []
         for w in waypoints:
             if any(v is not None for v in w[:5]):
@@ -150,10 +151,15 @@ class Hardware:
         self._run(dict(waypoints_deg=[[None] * 5 + [float(j6)]], speed_deg_s=speed_deg_s))
         return f"jog J6 to {round(j6)}"
 
-    def trajectory(self, waypoints, stops=(), speed_deg_s: float | None = None, settle: dict | None = None) -> dict:
-        """The whole run as one submission; the board stops at `stops` and settles at the end."""
+    def trajectory(self, waypoints, stops=(), speed_deg_s: float | None = None, settle: dict | None = None,
+                   readback_at_stops: bool = False) -> dict:
+        """The whole run as one submission; the board stops at `stops` and settles at the end.
+        `readback_at_stops` (2026-12-23, 用户的异步回读方法): passed-through segments are not read back; the
+        readback and its resistance check happen at the stops only. The returned `reached_deg` has None for a
+        passed waypoint."""
         return self._run(dict(waypoints_deg=[list(w) for w in waypoints], stops=list(stops) or None,
-                              speed_deg_s=speed_deg_s, settle=settle))
+                              speed_deg_s=speed_deg_s, settle=settle,
+                              readback_at_stops=True if readback_at_stops else None))
 
     def grip_result(self) -> str | None:
         return self._grip
@@ -387,7 +393,11 @@ def _run_continuous(backend, p: dict, group: Sequence[int], st: dict | None, cor
     began = time.time()
     steps = [p["steps"][i] for i in group]
     stop_at = MV.stops(p["steps"], group)
-    rec = backend.trajectory([MV.waypoint(s) for s in steps], stop_at, speed_deg_s=speed_deg_s, settle=st)
+    # 2026-12-23: the user's asynchronous-readback method (readback at the stops only) applied to the sorting's
+    # continuous runs: the gripper and the arm's segments are sent back to back, a readback only where a step
+    # asked for one (flow/moves.MV.stops).
+    rec = backend.trajectory([MV.waypoint(s) for s in steps], stop_at, speed_deg_s=speed_deg_s, settle=st,
+                             **({"readback_at_stops": True} if isinstance(backend, Hardware) else {}))
     reached = list(rec.get("reached") or [])
     fixes = list(rec.get("settle") or [])
     rb = backend.readback()
@@ -442,7 +452,13 @@ def _correct_held(backend, p: dict, cmd, rb, grip_rb=None) -> tuple[list, dict]:
         if r["goal"] is None:
             record["reason"] = r["reason"]
             break
-        rec = backend.move(r["goal"], settle=dict(tight))
+        try:
+            rec = backend.move(r["goal"], settle=dict(tight))
+        except Exception as exc:            # 2026-12-24: the servos refused the nudge (stall at J3): the block is
+            # already at the set-down (a little high) in the bin -- keep this pose and let the release go on
+            record["reason"] = f"nudge failed: {exc}"
+            record["nudge_failed"] = True
+            break
         rb = backend.readback()
         record["nudges"].append(dict(goal=[round(v, 2) for v in r["goal"]], moved_deg=r["moved_deg"],
                                      settle=list(rec.get("settle") or []), readback=rb))

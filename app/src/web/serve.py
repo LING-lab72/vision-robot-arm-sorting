@@ -28,7 +28,8 @@ accepted/ignored/rejected 三态，口径见 25-语音手势接口.md）。受�
 这组端点（2026-11-20 起不再代理），仿真控制台自己那一份只给它的独立页面用。
 
 实机接入前用 --replay 回放样例日志：页面、事件名、字段与实机相同，可以先验收
-“条数一致、延迟 ≤ 1 s”。运动类指令需要控制台，未接控制台时按 501 返回，不假装执行。
+“条数一致、延迟 ≤ 1 s”。手动控制优先走 --console；只给 --hardware 时用
+hardware_console.HardwareConsole 经 /api/v1 的 motion/* 接口执行，两者都没有才按 501 返回。
 """
 from __future__ import annotations
 
@@ -54,6 +55,8 @@ sys.path.insert(0, str(ROOT / "src"))
 import log_contract as L  # noqa: E402
 sys.path.insert(0, str(ROOT / "src" / "interact"))
 import intents as I  # noqa: E402
+from hardware.client import Client, RemoteError
+from hardware_console import HardwareConsole, HardwareConsoleError, HardwareMotionError  # noqa: E402  /api/v1 手动适配器（文档 54）
 from flow import script as FS  # noqa: E402   纯标准库：校验与存储，不导入 numpy
 from flow.capabilities import catalog as capability_catalog  # noqa: E402
 import arm_mesh as AM  # noqa: E402   整臂网格与每段姿态（T12）；numpy 缺失时降级为 501
@@ -61,11 +64,11 @@ import arm_mesh as AM  # noqa: E402   整臂网格与每段姿态（T12）；num
 WEB = Path(__file__).resolve().parent
 
 MODES = ("manual", "preset", "auto")
-PRESETS = ("dance", "stack", "carry")   # 预设动作 = config/flows/<名字>.yaml 流程脚本（三份都有，2026-11-21）
+PRESETS = ("dance", "stack", "carry", "scan")   # 预设动作 = config/flows/<名字>.yaml 流程脚本（2026-12-23 加 scan，板上有 scan.yaml）
 SOURCES = ("web", "mobile", "voice", "gesture", "timer", "button")
 CMDS = ("start", "stop", "set_mode", "run_preset", "set_joints", "move_to", "unlock_bin",
         "enable", "gripper", "heartbeat", "takeover", "speed", "drive", "goto", "flow_step", "alarm_ack", "release",
-        "run_script", "listen", "led", "beep")
+        "run_script", "gesture_once", "listen", "led", "beep")
 FLOW_STEPS = ("scan", "relocate", "plan", "grasp", "check", "retry", "back_off", "place", "verify", "home")
 FLOW_SCRIPT = "config/flows/sort.yaml"
 MOTION_CMDS = ("start", "run_preset", "set_joints", "move_to", "unlock_bin", "gripper", "drive", "goto")
@@ -433,6 +436,13 @@ class State:
         self.scene_json = scene_json
         self.scene_image = scene_image
         self.console = console
+        self.device = Client(hardware) if hardware else None
+        # 只配置 --hardware 时，旧页面的手动指令（set_joints/goto/move_to/gripper/speed/drive/
+        # enable/takeover/led/beep）由这个 Console 适配器经 /api/v1 的 motion/* 执行。
+        # 有 --console 时仍以旧控制台为准（它支持更全的连续运动）。
+        if self.console is None and self.device is not None:
+            self.console = HardwareConsole(self.device)
+        self.flow_lock = threading.Lock()
         self.hardware = hardware                 # 新流程的执行侧（/api/v1 硬件服务），与旧控制台是两回事（文档 54）
         self.timers = timers
         self.archive = archive
@@ -459,6 +469,9 @@ class State:
         self.interaction = I.Interaction(execute=self.run_command, pass_source=True)
         self.listener = None                     # 识别端子进程（src/interact/bridge.py listen）
         self.listener_out: Path | None = None
+        self._speech = None                      # WeNet 模型，第一次 WAV 转写时加载（src/audio/asr.py）
+        self._speech_lock = threading.Lock()
+        self._asr_pool = None                    # 单线程跑 WeNet（Ascend 会话属于创建它的线程）
 
     def console_sim(self) -> bool:
         """控制台是不是仿真：看它回读里自报的 mode（teleop/core.py：simulation / hardware），与
@@ -556,10 +569,12 @@ class State:
         # 没装 numpy 时降级为 None，页面退回线框骨架，不影响其它字段。
         pose = status.get("pose")
         frames = None
-        if pose:
+        valid_pose = (isinstance(pose, (list, tuple)) and len(pose) == 6
+                      and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in pose))
+        if valid_pose:
             try:
                 frames = AM.frames(pose)
-            except AM.ArmMeshUnavailable:
+            except (AM.ArmMeshUnavailable, TypeError, ValueError):
                 frames = None
         return dict(
             attached=True, error=self.console_error,
@@ -583,6 +598,10 @@ class State:
         )
 
     def _spawn_flow(self, args: list[str], source: str, command: str, script: str = "flow", log: bool = True) -> dict:
+        with self.flow_lock:
+            return self._launch(args, source, command, script, log)
+
+    def _launch(self, args, source, command, script, log):
         """Run the task executor as a child process (文档 32 §3): src/flow/orchestrator.py on the hardware service
         (`/api/v1`, `--hardware`). The old pipeline (src/pipeline/task.py on the old console) was archived in
         doc 55 归3; `--task pipeline` and `--pipeline-args` are gone with it.
@@ -606,7 +625,8 @@ class State:
         self.flow_out = ROOT / "data" / "flow" / "gateway_last.out"
         self.flow_out.parent.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ, ARM_GATEWAY=self.base_url, ARM_GATEWAY_TOKEN=self.token or "")
-        self.flow = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=self.flow_out.open("w"), stderr=subprocess.STDOUT)
+        with self.flow_out.open("w") as output:
+            self.flow = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT)
         self.flow_script = {"flow": "sort", "step": None}.get(script, script)
         if log:                                  # 语音/手势触发的由 intents 的事件记（带 confidence / detail）
             try:
@@ -640,15 +660,36 @@ class State:
 
     # ---- 语音 / 手势 ---------------------------------------------------------------------------------
     def stop_all(self, source: str) -> None:
-        """停止：写 stopped、放开操作权、停流程、停控制台。页面、语音、手势都走这里。"""
+        """停止：先阻断后续步骤，再请求硬件停止。收到应答不代表机械臂已静止。
+
+        硬件停止未确认时抛 ValueError（HTTP 层回 502）：文档 35 的“各页 · 停止”要求
+        实机联调时确认 POST /api/v1/motion/stop 成功；不能把连不上板卡说成已停止。
+        """
         self.append(dict(t=time.time(), event="stopped", reason=f"{source} 下发停止"))
         self.arm_off()
-        self.stop_flow()
-        if self.console is not None:
+        errors: list[str] = []
+        try:
+            self.stop_flow()
+        except OSError as exc:
+            errors.append(f"流程停止失败 {exc}")
+        adapter = self.console if isinstance(self.console, HardwareConsole) else None
+        if adapter is not None:
+            try:
+                adapter.stop()
+            except ValueError as exc:
+                errors.append(f"硬件停止未确认 {exc}")
+        elif self.console is not None:
             try:
                 self.console.stop()
             except ValueError:
-                pass
+                pass        # 旧控制台停止失败不阻断硬件停止路径（文档 35 要求的是确认硬件停止）
+        if self.device is not None and adapter is None:
+            try:
+                self.device.json("motion/stop", {}, timeout=3)
+            except (RemoteError, ValueError, OSError) as exc:
+                errors.append(f"硬件停止未确认 {exc}")
+        if errors:
+            raise ValueError("，".join(errors))
 
     def run_command(self, command: str, preset: str | None, source: str = "voice") -> str:
         """intents 受理的一条语音/手势指令：在这里执行；做不了就抛 ValueError / NotImplementedError，原因回给识别端。"""
@@ -660,6 +701,22 @@ class State:
             if not r.get("ok"):
                 raise ValueError(r.get("error") or "启动失败")
             return "已启动一整轮分拣"
+        if command == "home":
+            if self.flow and self.flow.poll() is None:
+                raise ValueError("流程正在运行，回位交给流程")
+            if self.console is None:
+                raise ValueError("未接控制台")
+            self.motion_lock.acquire()
+            try:
+                self.console.enable()
+                self.console.goto(named="observe_v1")
+            finally:
+                self.motion_lock.release()
+                try:
+                    self.console.stop()
+                except ValueError:
+                    pass
+            return "已回观察位"
         if command == "run_preset":
             if preset not in PRESETS or self.scripts.get(preset) is None:
                 raise NotImplementedError(f"预设动作“{preset}”还没有写成流程脚本（config/flows/{preset}.yaml）")
@@ -718,6 +775,43 @@ class State:
                 pass
         return dict(running=bool(p and p.poll() is None), exit_code=None if p is None else p.poll(), output=tail)
 
+    def transcribe(self, wav: bytes) -> str:
+        """A 16 kHz mono 16-bit WAV -> text, on the board's WeNet model (loaded once, one request at a time).
+        2026-12-23: the page records in the browser microphone and posts the WAV here; the text then goes through
+        the same /api/interact/voice path as a debug sentence (src/audio/asr.py, model data/models/wenet_asr)."""
+        import io
+        import wave
+        try:
+            with wave.open(io.BytesIO(wav), "rb") as w:
+                fmt = (w.getnchannels(), w.getsampwidth(), w.getframerate())
+                frames = w.getnframes()
+        except Exception as exc:                  # noqa: BLE001
+            raise ValueError("无法解析 WAV（要 16 kHz 单声道 16 位）") from exc
+        if fmt[0] != 1 or fmt[1] != 2 or not 8000 <= fmt[2] <= 48000:
+            raise ValueError(f"WAV 格式不对（要单声道 16 位，8–48 kHz；收到 {fmt[2]} Hz {fmt[0]} ch {fmt[1] * 8} bit）"
+                             " —— 模型会自己重采样到 16 kHz")
+        if not 0 < frames:
+            raise ValueError("WAV 是空的")
+        # 2026-12-23: the Ascend / ais_bench session (WeNet) belongs to the thread that created it; a second
+        # request on another HTTP thread failed with "ctx is NULL / ACL general failure". One worker thread does
+        # the load and every transcription, one at a time.
+        with self._speech_lock:
+            if self._asr_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self._asr_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr")
+            return self._asr_pool.submit(self._transcribe_one, wav).result()
+
+    def _transcribe_one(self, wav: bytes) -> str:
+        if self._speech is None:
+            sys.path.insert(0, str(ROOT / "src" / "audio"))
+            import asr
+            self._speech = asr.load()
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "voice.wav"
+            path.write_bytes(wav)
+            return self._speech.transcribe(str(path)) or ""
+
     def interact(self, path: str, body: dict) -> dict:
         it = self.interaction
         if path == "/api/interact/arm":
@@ -753,6 +847,7 @@ class State:
             except OSError:
                 pass
         return dict(running=bool(p and p.poll() is None), exit_code=None if p is None else p.poll(),
+                    hardware_configured=bool(self.hardware),
                     pid=None if p is None else p.pid, output=tail, task=self.task, script=self.flow_script)
 
     def alarms(self) -> list[dict]:
@@ -923,6 +1018,33 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail("没有这个接口", status=404)
         except ValueError as exc:                # 输入不合法（label 不在四类、confidence 不在 0–1）
             return self._fail(str(exc), status=409)
+
+    def _voice_wav(self):
+        """POST /api/interact/wav：网页录的 WAV（16 kHz 单声道 16 位）→ 板上 WeNet 转写 → 同一条指令判定。
+        返回与 /api/interact/voice 相同的结果，另带 text。"""
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc != self.headers.get("Host", ""):
+            return self._fail("跨源写操作被拒绝", status=403)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if not 0 < n <= 1024 * 1024:
+            return self._fail("WAV 太长或为空")
+        wav = self.rfile.read(n)
+        try:
+            text = self.state.transcribe(wav)
+        except ValueError as exc:
+            return self._fail(str(exc), status=409)
+        except Exception as exc:                  # noqa: BLE001  (no WeNet / ais_bench / model here)
+            return self._fail(f"转写失败：{type(exc).__name__}: {exc}", status=503)
+        try:
+            if not getattr(self.state.interaction, "armed", False):
+                self.state.interact("/api/interact/arm", {"armed": True})   # 2026-12-23: page voice arms itself
+            result = self.state.interact("/api/interact/voice", {"text": text})
+        except ValueError as exc:
+            return self._fail(str(exc), status=409)
+        return self._send(dict(result, text=text))
 
     def _fail(self, message, status=400, **extra):
         self._send(dict(ok=False, error=message,
@@ -1142,6 +1264,12 @@ class Handler(BaseHTTPRequestHandler):
         # （/api/frame/stream 已删，Z1.8：它转发控制台的 /stream.mjpg，控制台没有这条路由，实机必然 502；
         #  仿真上又按单张读一条无限流，30 s 超时。没有任何页面或 App 调用它。）
         if path == "/api/frame":
+            if self.state.device:
+                try:
+                    jpeg = self.state.device.frame()["jpeg"]
+                except (RemoteError, ValueError, KeyError, OSError) as exc:
+                    return self._fail(str(exc), status=502)
+                return self._send(jpeg, mime="image/jpeg")
             console = self.state.console
             if console is None:
                 return self._fail("未接控制台，没有画面", status=404)
@@ -1168,6 +1296,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if not self._authorized():
             return self._fail("token 无效", status=401)
+        if url.path == "/api/interact/wav":      # 音频本体, 不是 JSON; 在解析请求体之前分走
+            return self._voice_wav()
         if url.path not in ("/api/cmd", "/api/timers") and not url.path.startswith(("/api/interact/", "/api/scripts/")):
             return self._fail("没有这个接口", status=404)
         if not self._write_allowed():
@@ -1225,6 +1355,18 @@ class Handler(BaseHTTPRequestHandler):
         if source not in SOURCES:
             return self._fail(f"source 应为 {'/'.join(SOURCES)}")
 
+        if cmd == "gesture_once":
+            # 只读分类。不要喂给 intents 或 wait_gesture，避免触发已经武装的映射。
+            if not self.state.device:
+                return self._fail("未配置硬件服务，无法识别手势", status=501)
+            try:
+                result = self.state.device.detect("gesture", conf=0.0)
+                rows = result["results"]
+                prediction = dict(label=rows[0]["label"], confidence=rows[0]["conf"]) if rows else None
+            except (RemoteError, ValueError, KeyError, TypeError, OSError) as exc:
+                return self._fail(f"手势识别失败 {exc}", status=502)
+            return self._send(dict(ok=True, prediction=prediction))
+
         if cmd == "set_mode":
             mode = body.get("mode")
             if mode not in MODES:
@@ -1248,7 +1390,10 @@ class Handler(BaseHTTPRequestHandler):
         console = self.state.console
 
         if cmd == "stop":                              # 写 stopped、放开操作权、停流程、停控制台
-            self.state.stop_all(source)
+            try:
+                self.state.stop_all(source)
+            except ValueError as exc:                 # 硬件停止未确认：502，不冒充已停止
+                return self._fail(str(exc), status=502)
             return self._send(dict(ok=True, stopped=True, via_console=console is not None))
 
         if cmd == "listen":                            # 识别端开关：{on: true/false, voice: false}
@@ -1302,9 +1447,9 @@ class Handler(BaseHTTPRequestHandler):
             self.state.client_beat()
             try:
                 console.takeover() if cmd == "takeover" else console.enable()
+                self.state.console_status = console.status()
             except ValueError as exc:
                 return self._fail(str(exc), status=409)
-            self.state.console_status = console.status()
             self.state.arm_on()
             return self._send(dict(ok=True, enabled=True))
 
@@ -1343,10 +1488,10 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 try:
                     result = console.gripper(action)
+                    self.state.console_status = console.status()
                 except ValueError as exc:
                     return self._fail(str(exc), steps_done=getattr(exc, "steps_done", None),
                                       steps_total=getattr(exc, "steps_total", None))
-                self.state.console_status = console.status()
             finally:
                 self.state.motion_lock.release()
             grip = result.get("grip") or {}
@@ -1372,7 +1517,10 @@ class Handler(BaseHTTPRequestHandler):
         self.state.client_beat()
         self.state.arm_on()                            # 多段运动期间续租，页面停发心跳即停
         try:
-            status = console.status()                  # 最新的回读
+            try:
+                status = console.status()              # 最新的回读
+            except ValueError as exc:
+                return self._fail(str(exc), status=502)
             if status.get("busy"):
                 return self._fail("控制台正在运动中，等这一步结束再下发", status=409)
             try:
@@ -1441,6 +1589,9 @@ def main(argv=None) -> int:
                         help="跑编排器的命令（它要 numpy/opencv/onnxruntime），如 "
                              "\"uv run --with 'opencv-python<5' --with numpy --with onnxruntime python\"；默认本解释器")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--https-port", type=int, default=8443,
+                        help="同一个服务再开一个 HTTPS 端口（自签证书 data/web/tls/cert.pem+key.pem；0 关闭）。"
+                             "浏览器只在 https 或 localhost 下给麦克风，网页语音要用它")
     parser.add_argument("--lan", action="store_true", help="监听所有网卡，手机可访问（强制开启 token 鉴权）")
     parser.add_argument("--token", help="开启简单鉴权，请求带 X-Token 或 ?token=")
     args = parser.parse_args(argv)
@@ -1463,7 +1614,7 @@ def main(argv=None) -> int:
     state.base_url = f"http://127.0.0.1:{args.port}"
     if args.flow_python:
         state.flow_python = split_command(args.flow_python)
-    if console is not None:
+    if state.console is not None:                     # 旧控制台或 /api/v1 手动适配器，都要 ≥ 2 Hz 回读
         threading.Thread(target=state.poll_console, daemon=True).start()
     if timers is not None:
         threading.Thread(target=timers.run, daemon=True).start()
@@ -1482,10 +1633,25 @@ def main(argv=None) -> int:
     server.state = state                                        # type: ignore[attr-defined]
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     print(f"对外服务 http://{host}:{args.port}/   日志 {state.log_path}")
+    https = None
+    cert, key = ROOT / "data" / "web" / "tls" / "cert.pem", ROOT / "data" / "web" / "tls" / "key.pem"
+    if args.https_port and cert.is_file() and key.is_file():
+        import ssl as _ssl
+        https = Server(("0.0.0.0" if args.lan else "127.0.0.1", args.https_port), Handler)
+        https.state = state                                     # type: ignore[attr-defined]
+        _ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+        _ctx.load_cert_chain(str(cert), str(key))
+        https.socket = _ctx.wrap_socket(https.socket, server_side=True)
+        threading.Thread(target=https.serve_forever, daemon=True).start()
+        print(f"HTTPS https://{host}:{args.https_port}/ （自签证书 data/web/tls/；浏览器首次要信任一次）")
     if console is not None:
         print(f"控制台 {console.target}（运动指令转发过去，由它把关限位与禁区）")
+    elif state.console is not None:
+        print(f"硬件服务 {state.console.target}（手动点动经 /api/v1 motion/*；流程、相机也用它）")
     else:
-        print("未接控制台：运动类指令返回 501，只有日志与模式可用")
+        print("未接旧控制台，手动点动不可用")
+    if state.device:
+        print("已配置硬件服务，流程、相机、单帧手势识别与手动控制走 /api/v1")
     if timers is not None:
         print(f"定时启动 已启用 任务表 {timers.path}（默认无任务，到点前 "
               f"{Timers.LEAD:.0f} s 提示且可取消）")
@@ -1498,6 +1664,9 @@ def main(argv=None) -> int:
         print("\n已停止")
     finally:
         server.server_close()
+        if https is not None:
+            https.shutdown()
+            https.server_close()
     return 0
 
 

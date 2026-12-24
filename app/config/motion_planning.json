@@ -63,13 +63,13 @@
  },
  "release": {
   "table_gap_m": 0.003,
-  "bin_clearance_m": 0.015,
+  "bin_clearance_m": 0.005,
   "rise_m": 0.03,
   "max_block_tilt_deg": {
    "table": 17.0,
    "bin": 25.0,
    "stack": 8.0,
-   "bin_set": 25.0
+   "bin_set": 45.0
   },
   "_table_tilt_note": "2026-11-20: 8 -> 17 deg. The verified console pipeline put blocks down on the map codes at its own pitch whatever the grasp pitch: of 29 real puts the pitch changed by up to 16 deg between grip and put (block tilted that much in the fingers), and all 29 completed; let go 3 mm up, the block rocks onto its face (doc 34 §8, data/runs/console_grasp/log.jsonl). 8 deg kept far grasps (pitch 130-135) from being set down nearer the base.",
   "_tilt_note": "a block gripped at pitch p tilts with any J5 roll at another pitch or bearing; set down on the table it must be near level, dropped into a bin it only has to fit the 80 mm opening. yaw None keeps the J5 it was carried at. 2026-11-15: on the table the limit is max(table, the tilt the grasp gave the block + 1): a block squared by a tilted jaw (steep pitch + J5 roll, up to grasp.max_jaw_tilt_deg) is held that far out of level, and set down at the grasp's pitch and J5 it comes down exactly as it was lifted.",
@@ -92,7 +92,8 @@
   "max_pitches": 9,
   "_pitches_note": "2026-11-21: release pitches are solved per spot (release.pitches: solver.pitch_range, every grasp.pitch_scan step_deg, nearest the carry's first, at most max_pitches) within the level limit of where it goes plus the grasp's tilt; was a fixed spread of +-15 deg around the carry pitch, which could not reach a bin floor ~17 cm from the base (needs > 160) with a block picked at 27 cm (< 141).",
   "stack_gap_m": 0.006,
-  "_stack_gap_note": "2026-11-21: set down on a block, its bottom this far above the top (table_gap_m elsewhere). In the simulator with servos stopping up to 1.5 deg short, the held block's height came out within +-3-5 mm of the plan; at 3 mm it was pressed onto the block below in 2 of 4 stacks. Not tried on the arm."
+  "_stack_gap_note": "2026-11-21: set down on a block, its bottom this far above the top (table_gap_m elsewhere). In the simulator with servos stopping up to 1.5 deg short, the held block's height came out within +-3-5 mm of the plan; at 3 mm it was pressed onto the block below in 2 of 4 stacks. Not tried on the arm.",
+  "_bin_set_note_1223": "2026-12-23 用户: 分拣放桶要放到桶底。set 进桶在 rim+15 mm 的悬停位解不出（pitch 160+ 的 above 位 no IK）或 tilt 超 25 度, 于是 planner 退到 \"let go 1.5-2.0 cm above the lowest set-down\", 块从半空 1.8-2.3 cm 落下。bin_clearance 15 -> 5 mm, bin_set tilt 25 -> 45: 0.5-1.0 cm, fall 0.31/0.8 cm（离线 plan 复算）。块 30 mm、桶内宽 80 mm, 45 度仍放得进; 实机待测。"
  },
  "joint_limits_deg": {
   "1": [
@@ -112,8 +113,8 @@
    175
   ],
   "5": [
-   90,
-   270
+   60,
+   175
   ],
   "_note": "J1/J2: arm_limits soft limits. J3/J4 down to -3: the floor the console grasps have used since 2026-09-26 (J4 reads back -2..-3 when -5..-8 is asked). J5 90-270 = the course limit (2026-11-15, was 90-180). The 180 cap came from 'above 180 the gripper servo turns into the wrist camera's view' (operator 2026-09-26); the camera model puts the open jaw in the bottom quarter of the image around J5 0-45 and 150-210 and nowhere at 60-135 or 255-330 (period 180: the jaw is symmetric), and the camera is not used while a grasp descends, so occlusion limits observing poses, not grasps. Cable slack at 180-270 is still to be checked on site (arm_limits _sources.servo_5_upper): plans flag J5 outside j5_verified_deg.",
   "j5_verified_deg": [

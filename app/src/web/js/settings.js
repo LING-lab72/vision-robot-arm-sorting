@@ -16,7 +16,7 @@ export function createSettingsView(root, { catalog, prefs }) {
       </section>
       <section class="panel">
         <h2>页面偏好 <small>只存在这个浏览器里</small></h2>
-        <label class="field row"><input type="checkbox" id="cDebug"> 扩展与调试（预设动作、语音/手势调试输入）；也可用 <code>?debug=1</code></label>
+        <label class="field row"><input type="checkbox" id="cDebug"> 扩展与调试（预设动作等）；也可用 <code>?debug=1</code></label>
         <label class="field row"><input type="checkbox" id="cBeep"> 新报警时响一声</label>
         <p class="hint">作业台画面布局（并排 / 三维 / 相机）在作业台右上角切换，同样记在本浏览器。</p>
       </section>

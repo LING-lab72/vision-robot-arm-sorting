@@ -146,6 +146,18 @@ export const sendVoice = async (text) => {
   return payload;
 };
 
+/** 网页麦克风录的 WAV（16 kHz 单声道 16 位）→ 板上 WeNet 转写 → 同一条指令判定（POST /api/interact/wav） */
+export const sendVoiceWav = async (blob) => {
+  const res = await fetch(authUrl("/api/interact/wav"), {
+    method: "POST",
+    headers: { "Content-Type": "audio/wav", ...AUTH_HEADERS },
+    body: blob,
+  });
+  const payload = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(payload.error || `语音识别失败 ${res.status}`);
+  return payload;
+};
+
 /** 一帧手势分类结果（POST /api/interact/gesture）；服务端自己累计连续帧 */
 export const sendGestureFrame = async (label, confidence = 0.9) => {
   const res = await fetch(authUrl("/api/interact/gesture"), {

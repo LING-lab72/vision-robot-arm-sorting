@@ -223,9 +223,9 @@ def check(script) -> dict:
     unavailable = [u for u in uses if CAPABILITIES[u]["status"] == "unavailable"]
     partial = [u for u in uses if CAPABILITIES[u]["status"] == "partial"]
     for u in unavailable:
-        c.warn("", f"用到了还不可用的能力 {u}（{CAPABILITIES[u]['label']}）：{CAPABILITIES[u]['needs']}；运行时会在动臂前拒绝")
+        c.warn("", f"用到了还不可用的能力 {u}（{CAPABILITIES[u]['label']}）：{CAPABILITIES[u].get('needs') or ''}；运行时会在动臂前拒绝")
     for u in partial:
-        c.warn("", f"{u}（{CAPABILITIES[u]['label']}）：{CAPABILITIES[u]['needs']}")
+        c.warn("", f"{u}（{CAPABILITIES[u]['label']}）：{CAPABILITIES[u].get('needs') or ''}")
     return dict(ok=not c.errors, errors=c.errors, warnings=c.warnings, uses=uses,
                 moves=any(CAPABILITIES[u]["moves"] for u in uses), unavailable=unavailable, partial=partial,
                 runnable=not c.errors and not unavailable)

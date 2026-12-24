@@ -125,6 +125,18 @@ def touching(w: K.World, skip: Sequence = ()) -> K.World:
     return out
 
 
+def touching_place(w: K.World) -> K.World:
+    """2026-12-24: the place's `touching` fallback -- ONLY the neighbouring blocks are relaxed (exact boxes,
+    TOUCH_M); the bins, the platform and the table keep the strict clearance and position errors. The bin
+    clearance is not relaxed here: a block set down with the bins relaxed went against the bin wall (session
+    20261224_172034: release at block bottom 0.5 cm, fingers open only to J6 70 deg)."""
+    others = [lab for lab in w.block_labels() if lab not in w.exclude]
+    out = w.without(*others)
+    for lab in others:
+        out = out.with_extra(w.cmap.object_box(lab, w.tuning.table_z), TOUCH_M)
+    return out
+
+
 def allowed_tiers(w):
     configured = C.G.get('tiers', ['full'])
     chosen = w.tuning.search.get('grasp_tiers', configured)
@@ -310,7 +322,7 @@ def plan_place(w: K.World, start5: Sequence[float], held: GR.Held, dest: Destina
     why: list = []
     order = ("full", "touching")
     first = order.index(from_tier) if from_tier in order else len(order) - 1
-    for tier, wl in (("full", w), ("touching", touching(w)))[first:]:
+    for tier, wl in (("full", w), ("touching", touching_place(w)))[first:]:
         if tier not in allowed_tiers(w):
             continue
         n = len(why)

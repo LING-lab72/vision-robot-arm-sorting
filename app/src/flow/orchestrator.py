@@ -144,7 +144,7 @@ class Runner:
                        if not (CAPABILITIES[u].get('simulation_only') and sim)]
         if unavailable:
             raise StopFlow("脚本用到了还不可用的能力：" + "；".join(
-                f"{u}（{CAPABILITIES[u]['needs']}）" for u in unavailable))
+                f"{u}（{CAPABILITIES[u].get('needs') or ''}）" for u in unavailable))
 
     def actions(self, actions, in_block: bool, path: str = "steps") -> None:
         for i, a in enumerate(actions):

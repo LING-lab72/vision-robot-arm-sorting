@@ -5,6 +5,7 @@ name: sort
 title: 完整分拣（分步编排，试验）
 description: 扫描 → 每块解算、抓取、检查、空爪重试、投桶 → 再扫核对。新规划器仍在优化，网页「开始」默认跑已验证的旧流水线
 speed: 20                  # °/s，本流程期间的控制台速度（不超过 arm_limits.json 的上限）
+motion: continuous         # 2026-12-23: 连续轨迹 + 异步回读（通过点不回读，只在停点读回并查阻力）
 stop_after_alarms: 3       # 连续这么多块报警就整轮停
 
 steps:

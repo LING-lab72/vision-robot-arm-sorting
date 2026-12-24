@@ -162,8 +162,7 @@ CAPABILITIES: dict[str, dict] = {
                     timeout_s=P("num", "超时", 60, min=1, max=3600, unit="s")),
         results=["matched", "timeout", "failed"], success=["matched"]),
     "wait_voice": dict(
-        group="interact", label="等语音", moves=False, block=False, status="unavailable",
-        needs="语音识别目前不可用：板上收音与识别进程未接，/api/interact/voice 只有调试输入",
+        group="interact", label="等语音", moves=False, block=False, status="ready",
         help="等识别到含指定词的一句话，超时给 timeout",
         params=dict(words=P("str", "指令词", "开始", required=True, help="多个词用 / 分隔"),
                     timeout_s=P("num", "超时", 60, min=1, max=3600, unit="s")),
@@ -183,7 +182,6 @@ CAPABILITIES: dict[str, dict] = {
         results=["done", "failed"], success=["done"]),
     "say": dict(
         group="signal", label="语音播报", moves=False, block=False, status="unavailable",
-        needs="语音目前不可用：板上音频输出与播报未核对、未接",
         help="板上扬声器播报一句话",
         params=dict(text=P("str", "内容", "", required=True)),
         results=["done", "failed"], success=["done"]),
