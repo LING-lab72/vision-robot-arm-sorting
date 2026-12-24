@@ -1,4 +1,4 @@
-# 手势确认后分拣（PR #7 的“手势门”拆成步骤，2026-11-19 实机 run 20261119_181226 验证过同一套动作）：
+﻿# 手势确认后分拣（PR #7 的“手势门”拆成步骤，2026-11-19 实机 run 20261119_181226 验证过同一套动作）：
 # 扫描 → 抬到平视位（腕部相机正对前方）→ 蓝灯 + 短鸣 → 等操作员比 OK → 回观察位 → 逐块抓放。
 # 灯的约定：绿=放好，黄=夹空重试，红=失败放弃，蓝=等人，灭=结束。
 # 抓放用分步编排器（新规划器）：离线回放实机扫描可抓 152/163，但还没有上实机跑过整轮（文档 34 §8）。
@@ -13,7 +13,7 @@ steps:
   - step: led
     with: {color: white}
   - step: scan             # 幻影门槛只用在这一次：带近看补拍，真块 5–8 个视角（实机）；近端带 y < 11 cm 仍可能被去掉
-    with: {bins: bins_acrylic_v2_pair, refine: true, min_views: 3, min_score: 0.3}
+    with: {bins: bins_acrylic_v2_pair, refine: true, refine_max: 2, min_views: 3, min_score: 0.3, speed: 30}   # 2026-12-24: 与 sort.yaml 的提速一致（近看最多 2 块、扫描 30°/s）
     on_result:
       empty: [{step: led, with: {color: "off"}}, {stop: 桌上没有找到物块}]
   - step: pose

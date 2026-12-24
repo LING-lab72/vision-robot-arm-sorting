@@ -114,12 +114,34 @@ def _local(w: K.World) -> K.World:
     return w.with_tuning(type(t)(raw, t.source + " (local)", 0.0, list(t.notes)))
 
 
+def tower_labels(w: K.World) -> set:
+    """Blocks standing on another block, and the ones under them, on the table (a pile inside a bin is not one)."""
+    out: set = set()
+    for lab in w.block_labels():
+        chain, under = [lab], w.cmap.support_of(lab)
+        while under is not None and under.get("kind", "block") == "block" and under["id"] not in chain:
+            chain.append(under["id"])
+            under = w.cmap.support_of(under["id"])
+        if len(chain) > 1 and under is None:
+            out.update(chain)
+    return out
+
+
+def _relaxed(w: K.World, others: Sequence) -> tuple[K.World, list]:
+    """(world without the blocks a relaxed tier may come near, those blocks). A tower is never one of them: a touch
+    that only nudges a block on the table knocks a tower over. While one stands, the map keeps every clearance
+    (2026-12-23: the gripper's servo came down on a tower in "pipeline", and passed one 3.5 mm off in "touching")."""
+    towers = tower_labels(w)
+    loose = [lab for lab in others if lab not in towers]
+    return (w if towers else _local(w)).without(*loose), loose
+
+
 def touching(w: K.World, skip: Sequence = ()) -> K.World:
     """The other blocks taken out of the map and checked as exact boxes the gripper may come up to (TOUCH_M, no
     position error); the bins and everything else stay in the map with the configured clearance and errors
     (_local: without the map-wide sigma) -- a bin wall is not to be brushed."""
     others = [lab for lab in w.block_labels() if lab not in skip and lab not in w.exclude]   # not the held block
-    out = _local(w).without(*others)
+    out, others = _relaxed(w, others)
     for lab in others:
         out = out.with_extra(w.cmap.object_box(lab, w.tuning.table_z), TOUCH_M)
     return out
@@ -131,8 +153,10 @@ def touching_place(w: K.World) -> K.World:
     clearance is not relaxed here: a block set down with the bins relaxed went against the bin wall (session
     20261224_172034: release at block bottom 0.5 cm, fingers open only to J6 70 deg)."""
     others = [lab for lab in w.block_labels() if lab not in w.exclude]
-    out = w.without(*others)
-    for lab in others:
+    towers = tower_labels(w)
+    loose = [lab for lab in others if lab not in towers]
+    out = w.without(*loose)
+    for lab in loose:
         out = out.with_extra(w.cmap.object_box(lab, w.tuning.table_z), TOUCH_M)
     return out
 
@@ -158,7 +182,7 @@ def grasp_tiers(w: K.World, target: Target) -> list[tuple[str, K.World]]:
         elif tier == "touching":
             out.append((tier, touching(w, skip=(target.label,))))
         elif tier == "pipeline":
-            out.append((tier, _local(w).without(*others)))
+            out.append((tier, _relaxed(w, others)[0]))
     return out
 
 

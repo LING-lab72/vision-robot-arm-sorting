@@ -27,8 +27,8 @@ async function cmd(payload, ok) {
 export function createHomeView(root, { catalog }) {
   const RUN_SCRIPT_ORDER = ["sort", "gesture_recognize", "gesture_sort", "stack", "dance"];
   const GESTURE_RECOGNIZE = {
-    name: "gesture_recognize", title: "手势识别", builtin: true, runnable: true, moves: false,
-    description: "单帧识别腕部相机前的手势（握拳/展掌/OK/点赞），只显示结果，不执行动作",
+    name: "gesture_recognize", title: "手势识别", builtin: true, runnable: true, moves: true,
+    description: "先移到平视位，再识别腕部相机前的手势（握拳/展掌/OK/点赞），只显示结果，不执行手势对应的动作",
   };
   root.innerHTML = `
     <div class="home">
@@ -73,6 +73,10 @@ export function createHomeView(root, { catalog }) {
             <span class="dim" id="hVoiceState">点一下说话，说完再点一下</span>
           </div>
           <p class="hint" id="hVoiceResult"></p>
+          <div class="row">
+            <button id="hEmptyBins">清空桶计数</button>
+            <span class="dim" id="hEmptyBinsState">桶已倒空后点一下（桶满只按跨轮计数）</span>
+          </div>
           <div class="row">
             <span class="dim">速度</span>
             <input type="range" id="hSpeed" min="3" max="40" step="1" value="20" style="flex:1">
@@ -135,7 +139,7 @@ export function createHomeView(root, { catalog }) {
     const script = scripts.find((s) => s.name === name);
     if (submitting) return;
     if (!script?.runnable) return toast("请先选择可运行的脚本", "bad");
-    if (script.moves && !confirm(`「${script.title}」会动机械臂。\n${script.description ?? ""}\n${name === "gesture_sort" ? "等待 OK 超时后也会自动抓取。" : ""}请确认夹爪空置、人员已撤离工作区、有人在场观察。`)) return;
+    if (script.moves && !confirm(`「${script.title}」会动机械臂。\n${script.description ?? ""}\n${name === "gesture_sort" ? "等不到 OK 会停止，不会抓取。" : ""}请确认夹爪空置、人员已撤离工作区、有人在场观察。`)) return;
     submitting = true;
     try {
       if (name === "gesture_recognize") {
@@ -198,6 +202,7 @@ export function createHomeView(root, { catalog }) {
   $("hStart").addEventListener("click", () => launch("sort"));
   $("hRun").addEventListener("click", () => launch($("hScript").value));
   $("hStop").addEventListener("click", () => cmd({ cmd: "stop" }, "已发送停止请求，请确认设备静止"));
+  $("hEmptyBins").addEventListener("click", () => cmd({ cmd: "empty_bins" }, "桶计数已清零（桶是空的）"));
 
   // 2026-12-23: 语音识别 —— 进来点一下就能说（自动武装，说话 → 板上 WeNet → 同一条指令判定并执行）
   const homeVoice = createVoiceRecorder({
@@ -274,7 +279,7 @@ export function createHomeView(root, { catalog }) {
       $("hStart").disabled = !ready("sort");
       $("hRun").disabled = !ready($("hScript").value);
       root.querySelectorAll("[data-grip],[data-goto],#hSpeed").forEach((el) => el.disabled = !arm.attached || busy);
-      $("hStartHint").textContent = !configured ? "网关尚未配置硬件服务（--hardware），流程不可用。"
+      $("hStartHint").textContent = !configured ? "网关尚未配置硬件服务（--hardware），流程和识别不可用。"
         : busy ? "流程运行中，请查看下方进度。停止请求不会撤销已经下发的动作段。"
         : "分拣按类别投桶，叠罗汉按 stack 脚本选塔底。两项都会动臂，启动前请核对摆放。";
 

@@ -1,0 +1,15 @@
+# 2026-12-24: 空爪重试的第一段快扫（完整整场 field.yaml 的按排子集），用来看一看这一块还在不在原位附近，
+# 节约时间；快扫找不到任何块时才走整场 field.yaml。
+name: high_band
+title: 远排快扫
+j5: roll_zero
+settle_s: 0.8
+pause_s: 0
+board: true
+on_blocked: skip
+event: scan_view
+views:
+  - {name: high_j1_100, pose: [100, 125, 0, 0]}
+  - {name: high_j1_70, pose: [70, 125, 0, 0]}
+  - {name: mid_j1_110, pose: [110, 105, 15, 0]}
+  - {name: high_j1_80, pose: [80, 120, 0, 0]}

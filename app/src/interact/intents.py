@@ -34,6 +34,36 @@ def _split(key: str) -> tuple[str, str | None]:
     return command, preset or None
 
 
+def _syl_dist(a, b) -> int:
+    """Syllable substitutions (same length): 别罗汉 [bie, luo, han] vs 叠罗汉 [die, luo, han] is 1."""
+    return sum(x != y for x, y in zip(a, b))
+
+
+def pinyin_hits(flat: str, words: dict) -> dict:
+    """2026-12-24: the ASR is the course WeNet; a near-miss such as 别罗汉 for 叠罗汉 (one syllable's initial off)
+    is matched by pinyin when no exact word matched: a window of the text's syllables at <= 1 substitution.
+    Homophones (条舞 / 跳舞) are distance 0. Syllables only, no tone."""
+    try:
+        from pypinyin import lazy_pinyin
+    except Exception:                               # noqa: BLE001 - no pypinyin: exact matching only
+        return {}
+    text = [x.lower() for x in lazy_pinyin(flat)]
+    out: dict[str, str] = {}
+    for key, ws in words.items():
+        for w in ws:
+            if not any("\u4e00" <= ch <= "\u9fff" for ch in w):
+                continue                            # English/digit names have no pinyin syllables
+            syl = [x.lower() for x in lazy_pinyin(w)]
+            n = len(syl)
+            if n < 2 or n > len(text):
+                continue
+            limit = 1 if n >= 3 else 0             # 1 substitution only on 3+ syllables (别罗汉/叠罗汉)
+            if any(_syl_dist(text[i:i + n], syl) <= limit for i in range(len(text) - n + 1)):
+                out.setdefault(key, w)
+                break
+    return out
+
+
 class Interaction:
     """State of the voice/gesture side: armed switch, gesture streak, cooldowns, the last recognitions."""
 
@@ -76,6 +106,8 @@ class Interaction:
             for w in words:
                 if w in flat:
                     hits.setdefault(key, w)
+        if not hits:                        # 2026-12-24: near-misses by pinyin (别罗汉 -> 叠罗汉)
+            hits = pinyin_hits(flat, v["words"])
         base = dict(source="voice", input=text)
         with self.lock:
             if not hits:

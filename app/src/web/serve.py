@@ -68,7 +68,7 @@ PRESETS = ("dance", "stack", "carry", "scan")   # 预设动作 = config/flows/<�
 SOURCES = ("web", "mobile", "voice", "gesture", "timer", "button")
 CMDS = ("start", "stop", "set_mode", "run_preset", "set_joints", "move_to", "unlock_bin",
         "enable", "gripper", "heartbeat", "takeover", "speed", "drive", "goto", "flow_step", "alarm_ack", "release",
-        "run_script", "gesture_once", "listen", "led", "beep")
+        "run_script", "gesture_once", "empty_bins", "listen", "led", "beep")
 FLOW_STEPS = ("scan", "relocate", "plan", "grasp", "check", "retry", "back_off", "place", "verify", "home")
 FLOW_SCRIPT = "config/flows/sort.yaml"
 MOTION_CMDS = ("start", "run_preset", "set_joints", "move_to", "unlock_bin", "gripper", "drive", "goto")
@@ -472,6 +472,7 @@ class State:
         self._speech = None                      # WeNet 模型，第一次 WAV 转写时加载（src/audio/asr.py）
         self._speech_lock = threading.Lock()
         self._asr_pool = None                    # 单线程跑 WeNet（Ascend 会话属于创建它的线程）
+        self._dance_thread = None                # 2026-12-24: 课程原版跳舞（10 s）在后台线程里跑
 
     def console_sim(self) -> bool:
         """控制台是不是仿真：看它回读里自报的 mode（teleop/core.py：simulation / hardware），与
@@ -635,6 +636,33 @@ class State:
                 pass
         return dict(ok=True, started=True, pid=self.flow.pid, args=args, task=script)
 
+    def start_course_dance(self, seconds: float = 10.0) -> str:
+        """2026-12-24: 语音/预设“跳舞”改成课程原版跳舞（src/tools/course_dance.py，Arm_Lib 直接下发，10 s）。
+        硬件服务占着舵机，先 stop，跳完再 start；跳舞本身绕过硬件服务的限位/回读，与那份脚本的注释一致。"""
+        if self._dance_thread is not None and self._dance_thread.is_alive():
+            raise ValueError("跳舞还在进行")
+        if self.flow and self.flow.poll() is None:
+            raise ValueError("流程正在运行，跳舞交给流程")
+        self._dance_thread = threading.Thread(target=self._course_dance, args=(float(seconds),), daemon=True,
+                                              name="course-dance")
+        self._dance_thread.start()
+        return f"已开始课程跳舞 {float(seconds):g} s"
+
+    def _course_dance(self, seconds: float) -> None:
+        script = ROOT / "scripts" / "hardware_up.sh"
+        try:
+            subprocess.run(["sh", str(script), "stop"], cwd=str(ROOT), timeout=30, check=False)
+            subprocess.run([*self.flow_python, str(ROOT / "src" / "tools" / "course_dance.py"),
+                            "--seconds", str(seconds)], cwd=str(ROOT), timeout=seconds + 40, check=False)
+        except Exception as exc:                     # noqa: BLE001 - the record says why; the hardware comes back below
+            self.append(dict(t=time.time(), event="dance_failed", reason=f"{type(exc).__name__}: {exc}"))
+        finally:
+            try:
+                subprocess.run(["sh", str(script), "start"], cwd=str(ROOT), timeout=90, check=False)
+                self.append(dict(t=time.time(), event="dance_done", seconds=seconds))
+            except Exception as exc:                 # noqa: BLE001
+                self.append(dict(t=time.time(), event="dance_failed", reason=f"硬件服务没起回来: {exc}"))
+
     def start_task(self, source: str = "web", log: bool = True) -> dict:
         """启动一整轮分拣（按钮、语音、手势、定时都走这里）：按 config/flows/sort.yaml 跑分步编排器
         （doc 55 流9 切成默认入口，归3 把旧流水线归档后只剩这一条路）。
@@ -651,6 +679,12 @@ class State:
         got = self.scripts.get(name) if isinstance(name, str) else None
         if got is None:
             return dict(ok=False, error=f"没有脚本 {name!r}")
+        if name == "dance" and self.hardware:      # 2026-12-24: “跳舞”脚本也走课程原版 10 s 跳舞（不再跑 dance.yaml 流程）
+            try:
+                note = self.start_course_dance(10.0)
+            except ValueError as exc:
+                return dict(ok=False, error=str(exc))
+            return dict(ok=True, course_dance=True, seconds=10.0, message=note)
         c = got["check"]
         if not c["ok"]:
             return dict(ok=False, error="脚本有错误：" + c["errors"][0]["message"])
@@ -703,6 +737,16 @@ class State:
             if error:
                 raise ValueError(error)
             return "已停止"
+        if source == "gesture" and self.hardware:
+            # 验收分支的手势门：手势指令只在静止的 gesture_view 平视位执行（识别端也只在那里读手势帧）
+            from hardware.client import Client
+            from interact.gesture_wait import waiting
+            try:
+                ready = waiting(Client(self.hardware).state())
+            except Exception as exc:
+                raise ValueError("无法确认手势等待位") from exc
+            if not ready:
+                raise ValueError("手势指令仅在静止的 gesture_view 平视位可用")
         if command == "start":
             r = self.start_task(source=source, log=False)
             if not r.get("ok"):
@@ -724,7 +768,16 @@ class State:
                 except ValueError:
                     pass
             return "已回观察位"
+        if command == "run_script":
+            if not preset:
+                raise ValueError("没说脚本名")
+            r = self.run_script(preset, source=source, log=False)
+            if not r.get("ok"):
+                raise ValueError(r.get("error") or "启动失败")
+            return r.get("message") or f"已开始 {preset}"
         if command == "run_preset":
+            if preset == "dance" and self.hardware:
+                return self.start_course_dance(10.0)
             if preset not in PRESETS or self.scripts.get(preset) is None:
                 raise NotImplementedError(f"预设动作“{preset}”还没有写成流程脚本（config/flows/{preset}.yaml）")
             r = self.run_script(preset, source=source, log=False)
@@ -769,7 +822,8 @@ class State:
         if self.listener and self.listener.poll() is None:
             return dict(ok=True, already=True, pid=self.listener.pid)
         cmd = [*self.flow_python, str(ROOT / "src" / "interact" / "bridge.py"), "--gateway", self.base_url,
-               *(["--token", self.token] if self.token else []), "listen", *(["--voice"] if voice else [])]
+               *(["--token", self.token] if self.token else []), "listen",
+               *(["--hardware", self.hardware] if self.hardware else []), *(["--voice"] if voice else [])]
         self.listener_out = ROOT / "data" / "web" / "listen.out"
         self.listener_out.parent.mkdir(parents=True, exist_ok=True)
         self.listener = subprocess.Popen(cmd, cwd=ROOT, stdout=self.listener_out.open("w"), stderr=subprocess.STDOUT)
@@ -823,6 +877,19 @@ class State:
             return self._asr_pool.submit(self._transcribe_one, wav).result()
 
     def _transcribe_one(self, wav: bytes) -> str:
+        # 2026-12-24: try the host's SenseVoice first (the PC's compute service, planning.remote.url); any
+        # failure/rejection falls back to the board's WeNet below.
+        try:
+            sys.path.insert(0, str(ROOT / "src"))
+            from compute import _post
+            import base64
+            answer = _post("asr", {"wav_b64": base64.b64encode(wav).decode("ascii")}, 12.0)
+            text = (answer.get("result") or {}).get("text")
+            if isinstance(text, str):
+                self.append(dict(t=time.time(), event="asr_route", route="host", text=text[:80]))
+                return text
+        except Exception as exc:                 # noqa: BLE001
+            self.append(dict(t=time.time(), event="asr_route", route="board", reason=f"{type(exc).__name__}: {exc}"))
         if self._speech is None:
             sys.path.insert(0, str(ROOT / "src" / "audio"))
             import asr
@@ -1417,6 +1484,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(dict(ok=True, stopped=True, via_console=console is not None,
                                    via_hardware=self.state.hardware is not None))
 
+        if cmd == "empty_bins":                         # 2026-12-24: 桶倒空后把跨轮计数清零（桶满只按计数，扫描看不到桶里）
+            design = body.get("design")
+            if not design:
+                try:
+                    mp = json.loads((ROOT / "config" / "motion_planning.json").read_text(encoding="utf-8"))
+                    design = mp.get("bins")
+                except (OSError, ValueError):
+                    design = None
+            if not isinstance(design, str) or not design:
+                return self._fail("不知道桶设计（config/motion_planning.json 的 bins）")
+            from flow import bins as BN
+            BN.forget(design, root=ROOT / "data" / "flow")
+            return self._send(dict(ok=True, design=design,
+                                   counts=BN.counts(design, root=ROOT / "data" / "flow") or {}))
+
         if cmd == "listen":                            # 识别端开关：{on: true/false, voice: false}
             if body.get("on") is False:
                 return self._send(dict(ok=True, stopped=self.state.stop_listener()))
@@ -1537,6 +1619,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._fail("上一条运动指令还在执行，等它结束或用 stop 中止", status=409)
         self.state.client_beat()
         self.state.arm_on()                            # 多段运动期间续租，页面停发心跳即停
+        if isinstance(console, HardwareConsole):
+            console.begin()                            # stop() 之后旧的移动步骤不再执行（验收分支的修复）
         try:
             try:
                 status = console.status()              # 最新的回读

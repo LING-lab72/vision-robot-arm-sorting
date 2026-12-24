@@ -16,7 +16,7 @@ export function createSettingsView(root, { catalog, prefs }) {
       </section>
       <section class="panel">
         <h2>页面偏好 <small>只存在这个浏览器里</small></h2>
-        <label class="field row"><input type="checkbox" id="cDebug"> 扩展与调试（预设动作等）；也可用 <code>?debug=1</code></label>
+        <label class="field row"><input type="checkbox" id="cDebug"> 扩展与调试（预设动作、语音/手势调试输入）；也可用 <code>?debug=1</code></label>
         <label class="field row"><input type="checkbox" id="cBeep"> 新报警时响一声</label>
         <p class="hint">作业台画面布局（并排 / 三维 / 相机）在作业台右上角切换，同样记在本浏览器。</p>
       </section>
@@ -47,7 +47,7 @@ export function createSettingsView(root, { catalog, prefs }) {
         <span>语音词表</span><b>${Object.entries(it.voice?.words ?? {}).map(([k, w]) => `${esc(k)}：${esc(w.join("/"))}`).join("<br>")}</b>
         <span>手势映射</span><b>${Object.entries(it.gesture?.map ?? {}).map(([k, v]) => `${esc(k)} → ${esc(v)}`).join("，")}</b>
         <span>手势判定</span><b>置信度 ≥ ${it.gesture?.threshold}，连续 ${it.gesture?.frames} 帧，冷却 ${it.gesture?.cooldown_s} s</b></div>
-        <p class="hint">脚本里的「等手势」读的就是这里的识别结果；识别端武装时，手势还会执行上面映射的指令。</p>`;
+        <p class="hint">流程从硬件服务独立读取新帧。需要流程确认时请关闭额外监听，避免武装后同时触发映射指令。</p>`;
     } catch {
       $("cInteract").textContent = "读不到：未接控制台，或控制台没有 /api/interact";
     }

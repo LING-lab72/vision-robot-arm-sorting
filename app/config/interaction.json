@@ -6,7 +6,9 @@
       "stop": [
         "停止",
         "停下",
-        "别动"
+        "别动",
+        "停一下",
+        "停下来"
       ],
       "start": [
         "启动",
@@ -42,6 +44,25 @@
       ],
       "run_preset:carry": [
         "搬运"
+      ],
+      "run_script:sort": [
+        "完整分拣"
+      ],
+      "run_script:stack3": [
+        "叠三层",
+        "stack3"
+      ],
+      "run_script:gesture_sort": [
+        "手势分拣"
+      ],
+      "run_script:gripper_check": [
+        "夹爪自检"
+      ],
+      "run_script:retry": [
+        "空爪重试"
+      ],
+      "run_script:ready_signal": [
+        "就绪提示"
       ]
     }
   },

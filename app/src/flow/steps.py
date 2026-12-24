@@ -363,6 +363,13 @@ def _find(scene: dict, near: dict) -> dict | None:
     return best
 
 
+def _nearest(scene: dict, near: dict) -> dict | None:
+    """2026-12-24: the nearest block on the table, however far. A missed grasp's closing sweep can push a block
+    past the find_radius_m window; the retry is still about the same block (the page has no other way to say so).
+    `_find` keeps the window for the verify's "still on the table" check."""
+    return min(blocks(scene), key=lambda o: math.dist(o["centre_m"], near["centre_m"]), default=None)
+
+
 def free_spots(scene: dict, block: dict, area=TABLE_AREA_M, step: float = SPOT_STEP_M,
                clear: float = SPOT_CLEAR_M, min_move: float = SPOT_MIN_MOVE_M) -> list[list[float]]:
     """Spots on the page where `block` could be set down: its footprint circle `clear` away from every other
@@ -494,15 +501,31 @@ def scan(ctx: Context, bins: str | None = None, source: str | None = None, refin
         near = ctx.block["centre_m"] if refine == "block" and ctx.block else None
         speed = float(speed) if speed else None
         run = sub.file("scan")           # the views live in <session>/scan_<n>/scan/, as locate expects
-        try:
-            refined = _observe_scan(ctx, run, bins=bins, refine=refine, near=near, observe=observe,
-                                    refine_max=int(refine_max or 0), speed=speed)
-        except Exception as exc:
-            # Z1.2 (docs/current/52): a scan that fails midway left the arm at its last (close-look) view, and the
-            # next grasp was refused for starting 14 deg off the observe pose (2026-12-03 实机 hw1203pm_ht09).
-            back = home(ctx)
-            note = "已回观察位" if back.result == "done" else f"回观察位也失败：{back.summary}"
-            raise RuntimeError(f"扫描失败：{exc}；{note}") from exc
+        # 2026-12-24: 空爪重试先走排内快扫（4 个视角，约半场），块还在原处附近就省下整场；找不到块再走整场 field。
+        # 基座 y >= 0.23 m 是地图远排（地图 y 10-17 cm），否则是近排；两排分别由高视角 / 近视角覆盖。
+        got_quick = False
+        if near is not None:
+            quick = "high_band" if near[1] >= 0.23 else "near_row"
+            try:
+                _observe_scan(ctx, run, bins=None, refine=False, near=None, observe=quick, refine_max=0, speed=speed)
+                ST.locate(sub)
+                qloc = sub.load("located.json")
+                got_quick = any(o.get("kind") == "block" and not o.get("noise") and int(o.get("views") or 0) >= 2
+                                and math.dist(o["centre_m"], near) <= 0.12 for o in qloc.get("objects", []))
+                sub.log("quick_scan", observe=quick, found=got_quick)
+            except Exception:
+                got_quick = False
+        if got_quick:
+            near = None
+            refined = 0
+        else:
+            try:
+                refined = _observe_scan(ctx, run, bins=bins, refine=refine, near=near, observe=observe,
+                                        refine_max=int(refine_max or 0), speed=speed)
+            except Exception as exc:
+                back = home(ctx)
+                note = "已回观察位" if back.result == "done" else f"回观察位也失败：{back.summary}"
+                raise RuntimeError(f"扫描失败：{exc}；{note}") from exc
         back = home(ctx)                 # plans start at the observe pose; the scan ends at its last view
         if back.result != "done":
             raise RuntimeError(f"扫描后回观察位失败：{back.summary}")
@@ -530,9 +553,9 @@ def scan(ctx: Context, bins: str | None = None, source: str | None = None, refin
 def relocate(ctx: Context, **_) -> Outcome:
     """Find the current block again in the latest scene (it may have been nudged by a missed grasp)."""
     ctx.load_latest()
-    found = _find(ctx.scene, ctx.block)
+    found = _nearest(ctx.scene, ctx.block)
     if not found:
-        return Outcome("gone", f"重扫后在 {FIND_RADIUS_M * 100:.0f} cm 内找不到 {ctx.block['name']}")
+        return Outcome("gone", f"重扫后桌上找不到 {ctx.block['name']}")
     moved = math.dist(found["centre_m"], ctx.block["centre_m"])
     keep = {k: ctx.block[k] for k in ("failed_j5", "bin") if k in ctx.block}     # what the attempts learnt
     ctx.block = dict(found, name=ctx.block["name"], **keep)

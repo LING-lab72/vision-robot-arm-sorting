@@ -27,6 +27,7 @@ for sub in ("", "spatial", "vision"):
 
 import planning                                   # noqa: E402
 import solve                                      # noqa: E402
+import compute                                    # noqa: E402  (docs/current/53: scene/plan/map on the host)
 from perception import blocks as PB               # noqa: E402
 from planning.collision_map import CollisionMap   # noqa: E402
 
@@ -89,7 +90,7 @@ def scan(sess: FlowSession, bins_design: str | None = None, really: bool = False
     refined = 0
     if refine or refine_near is not None:
         before = len(json.loads((run / "views.json").read_text(encoding="utf-8")))
-        scene = PB.build_run(run)
+        scene, _cinfo = compute.scene(run)
         needs = None
         if refine_near is not None:
             def needs(cube, _near=tuple(refine_near), _reg=scene.get("registration")):
@@ -127,7 +128,13 @@ def locate(sess: FlowSession, scan_dir: str | Path | None = None, bins_design: s
     from . import observe as OB
     t = tuning or planning.tuning.default()
     run_dir = Path(scan_dir) if scan_dir else sess.file("scan")
-    scene = PB.build_run(run_dir)
+    # 2026-12-24: the scene may come from the host (planning.remote); a scene.json newer than views.json is reused
+    scene_file, views_file = run_dir / "scene.json", run_dir / "views.json"
+    if scene_file.is_file() and views_file.is_file() and scene_file.stat().st_mtime >= views_file.stat().st_mtime:
+        scene, cinfo = load_json(scene_file), dict(route="cache", path=str(scene_file))
+    else:
+        scene, cinfo = compute.scene(run_dir)
+    sess.log("locate_scene", **cinfo)
     if (run_dir/'bounded_observation.json').exists():
         for cube in scene.get('cubes', []):
             cube.update(position_source='scan', confirmation='uncertain' if OB.weak(cube) else 'confirmed')
@@ -150,7 +157,8 @@ def build_map(sess: FlowSession, located=None, extra_boxes: Sequence[dict] = (),
     """located.json (+ extra boxes {name, centre_m, size_m, yaw_deg}) -> collision_map.json.
     Blocks are upright boxes; bins are their four walls and floor plate under one label."""
     loc = load_json(located) if located is not None else sess.load("located.json")
-    m = solve.collision_map(loc, extra_boxes, cell_m, tuning)
+    m, _cinfo = compute.build_map(loc, extra_boxes, cell_m, tuning)
+    sess.log("map_route", **_cinfo)
     m.source = dict(made_by="flow.build_map", located=str(sess.file("located.json")) if located is None else "given",
                     t=time.time())
     m.save(sess.file("collision_map.json"))
@@ -165,7 +173,8 @@ def plan(sess: FlowSession, task, cmap=None) -> dict:
     """Collision map + task (solve/pick_place.py) -> plan.json (pick, place, return MotionPlans)."""
     task, attempts = load_json(task), []
     src = cmap if cmap is not None else sess.file("collision_map.json")
-    out = solve.plan(CollisionMap.load(src), task, attempts)
+    out, _cinfo = compute.plan(CollisionMap.load(src), task, attempts)
+    sess.log("plan_route", **_cinfo)
     for one in (*attempts, out):
         one["map"]["file"] = str(src) if isinstance(src, (str, Path)) else str(sess.file("collision_map.json"))
     if len(attempts) > 1:
