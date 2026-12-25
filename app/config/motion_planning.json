@@ -64,7 +64,7 @@
  "release": {
   "table_gap_m": 0.003,
   "bin_clearance_m": 0.005,
-  "rise_m": 0.03,
+  "rise_m": 0.02,
   "max_block_tilt_deg": {
    "table": 17.0,
    "bin": 25.0,
@@ -91,9 +91,10 @@
   "_over_rim_note": "2026-11-21: set into a bin (mode 'set'), the pose above has the held block's bottom bin_clearance_m over the rim plus the first of these that reaches; it comes straight down inside the walls from there.",
   "max_pitches": 9,
   "_pitches_note": "2026-11-21: release pitches are solved per spot (release.pitches: solver.pitch_range, every grasp.pitch_scan step_deg, nearest the carry's first, at most max_pitches) within the level limit of where it goes plus the grasp's tilt; was a fixed spread of +-15 deg around the carry pitch, which could not reach a bin floor ~17 cm from the base (needs > 160) with a block picked at 27 cm (< 141).",
-  "stack_gap_m": 0.006,
+  "stack_gap_m": 0.002,
   "_stack_gap_note": "2026-11-21: set down on a block, its bottom this far above the top (table_gap_m elsewhere). In the simulator with servos stopping up to 1.5 deg short, the held block's height came out within +-3-5 mm of the plan; at 3 mm it was pressed onto the block below in 2 of 4 stacks. Not tried on the arm.",
-  "_bin_set_note_1223": "2026-12-23 用户: 分拣放桶要放到桶底。set 进桶在 rim+15 mm 的悬停位解不出（pitch 160+ 的 above 位 no IK）或 tilt 超 25 度, 于是 planner 退到 \"let go 1.5-2.0 cm above the lowest set-down\", 块从半空 1.8-2.3 cm 落下。bin_clearance 15 -> 5 mm, bin_set tilt 25 -> 45: 0.5-1.0 cm, fall 0.31/0.8 cm（离线 plan 复算）。块 30 mm、桶内宽 80 mm, 45 度仍放得进; 实机待测。"
+  "_bin_set_note_1223": "2026-12-23 用户: 分拣放桶要放到桶底。set 进桶在 rim+15 mm 的悬停位解不出（pitch 160+ 的 above 位 no IK）或 tilt 超 25 度, 于是 planner 退到 \"let go 1.5-2.0 cm above the lowest set-down\", 块从半空 1.8-2.3 cm 落下。bin_clearance 15 -> 5 mm, bin_set tilt 25 -> 45: 0.5-1.0 cm, fall 0.31/0.8 cm（离线 plan 复算）。块 30 mm、桶内宽 80 mm, 45 度仍放得进; 实机待测。",
+  "_stack_release_note": "2026-12-25: rise_m 0.03 -> 0.02 and stack_gap_m 0.002 (the stack's let-go height was a bit high; the lift after aligning dragged the block)"
  },
  "joint_limits_deg": {
   "1": [
